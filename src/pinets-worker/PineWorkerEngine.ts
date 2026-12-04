@@ -10,6 +10,7 @@ import type {
 import type { OHLCV } from '@luxalgo/vela/plugin';
 import type { BarRange } from '@luxalgo/vela/plugin';
 import type { InputValue } from '@luxalgo/vela/plugin';
+import type { MarketTimeSource } from 'pinets';
 import type { MainToWorker, WorkerToMain, WorkerLike } from './protocol';
 import type { PineLibraryImport, PineLibraryResolver, PropsFilter } from '../pinets/runtime';
 import { watchFootprints, type FootprintRange, type FootprintSource, type FootprintWatch } from '../pinets/footprints';
@@ -50,6 +51,8 @@ export interface PineWorkerOptions {
      * like `fetchSeries`). Absent ≡ `request.footprint()` answers `na` on every bar.
      */
     footprints?: FootprintSource;
+    /** Batched trading-day and period windows for Pine time built-ins. Runs on the main thread. */
+    marketTime?: MarketTimeSource;
     /**
      * Where the libraries of `import <user>/<library>/<version>` statements come from.
      * Runs on the main thread: the worker asks it at prepare for each library a script
@@ -84,6 +87,8 @@ interface SessionEntry {
     lastSentTime: number;
     /** The session's link to the engine's footprint source: a change there re-runs the session. */
     footprints?: FootprintWatch;
+    /** Abort controllers for this session's in-flight market-time source calls. */
+    marketTimeRequests?: Map<number, AbortController>;
 }
 
 /**
@@ -109,6 +114,7 @@ export class PineWorkerEngine implements ScriptingEngine {
     private readonly defaultProps: Record<string, InputValue> | undefined;
     private readonly propsVisibility: PropsFilter | undefined;
     private readonly footprints: FootprintSource | undefined;
+    private readonly marketTime: MarketTimeSource | undefined;
     private readonly importResolver: PineLibraryResolver | undefined;
     private readonly prepares = new Map<number, { resolve: (p: PreparedScript) => void; reject: (e: Error) => void }>();
     private readonly sessions = new Map<number, SessionEntry>();
@@ -121,6 +127,7 @@ export class PineWorkerEngine implements ScriptingEngine {
         this.defaultProps = opts.defaultProps;
         this.propsVisibility = opts.props;
         this.footprints = opts.footprints;
+        this.marketTime = opts.marketTime;
         this.importResolver = opts.importResolver;
     }
 
@@ -148,6 +155,7 @@ export class PineWorkerEngine implements ScriptingEngine {
         // More footprint history re-runs the session the way a completed backfill does: a
         // fresh full snapshot, coalesced behind a static run in flight, a restarted stream.
         if (this.footprints) entry.footprints = watchFootprints(this.footprints, () => this.notifyBars(sessionId, 'complete'));
+        if (this.marketTime) entry.marketTimeRequests = new Map();
         if (mode === 'live') entry.footprints?.runStarted(true);
         this.sessions.set(sessionId, entry);
         const msg: MainToWorker = {
@@ -162,6 +170,7 @@ export class PineWorkerEngine implements ScriptingEngine {
             mode,
             historyState: req.historyState,
             ...(this.footprints ? { footprints: true as const } : {}),
+            ...(this.marketTime ? { marketTime: true as const } : {}),
         };
         // Live messages never enter the pending-run bookkeeping — the stream acks nothing.
         if (mode === 'live') this.post(msg);
@@ -174,9 +183,10 @@ export class PineWorkerEngine implements ScriptingEngine {
                     this.post({ kind: 'getContext', sessionId, reqId, select });
                 }),
             stop: () => {
+                this.sessions.delete(sessionId);
+                this.abortMarketTime(entry);
                 this.post({ kind: 'stop', sessionId });
                 entry.footprints?.stop();
-                this.sessions.delete(sessionId);
             },
             update: (inputs, props) => {
                 const msg: MainToWorker = { kind: 'update', sessionId, inputs, ...(props ? { props } : {}) };
@@ -253,6 +263,7 @@ export class PineWorkerEngine implements ScriptingEngine {
     terminate(): void {
         this.worker?.terminate();
         this.worker = null;
+        for (const entry of this.sessions.values()) this.abortMarketTime(entry);
     }
 
     private barsOf(req: ExecutionRequest): OHLCV[] {
@@ -261,8 +272,11 @@ export class PineWorkerEngine implements ScriptingEngine {
 
     private workerInstance(): WorkerLike {
         if (!this.worker) {
-            this.worker = this.spawn();
-            this.worker.addEventListener('message', (e) => this.onMessage(e.data as WorkerToMain));
+            const worker = this.spawn();
+            this.worker = worker;
+            worker.addEventListener('message', (e) => {
+                if (this.worker === worker) this.onMessage(e.data as WorkerToMain);
+            });
         }
         return this.worker;
     }
@@ -306,11 +320,21 @@ export class PineWorkerEngine implements ScriptingEngine {
                 return;
             }
             case 'fetchSeries':
-                void this.serveFetch(msg.reqId, msg.symbol, msg.timeframe, msg.range);
+                void this.serveFetch(msg.reqId, msg.sessionId, msg.symbol, msg.timeframe, msg.range);
                 return;
             case 'fetchFootprints':
                 void this.serveFootprints(msg.reqId, msg.sessionId, msg.symbol, msg.timeframe, msg.range);
                 return;
+            case 'fetchMarketTime':
+                void this.serveMarketTime(msg);
+                return;
+            case 'cancelMarketTime': {
+                const requests = this.sessions.get(msg.sessionId)?.marketTimeRequests;
+                const abort = requests?.get(msg.reqId);
+                requests?.delete(msg.reqId);
+                abort?.abort();
+                return;
+            }
             case 'resolveImport':
                 void this.serveImport(msg.reqId, msg.path, msg.info);
                 return;
@@ -323,13 +347,9 @@ export class PineWorkerEngine implements ScriptingEngine {
         }
     }
 
-    /**
-     * Answer a worker's secondary-fetch request via the orchestrator's gateway. Any
-     * live session's `fetchSeries` works — they all route to the same chart-level
-     * cache-backed gateway (same provider, neutral by (symbol, timeframe)).
-     */
-    private async serveFetch(reqId: number, symbol: string, timeframe: string, range: BarRange): Promise<void> {
-        const fetchSeries = [...this.sessions.values()].find((s) => s.req.fetchSeries)?.req.fetchSeries;
+    /** Answer a worker's secondary fetch through the requesting session's gateway. */
+    private async serveFetch(reqId: number, sessionId: number, symbol: string, timeframe: string, range: BarRange): Promise<void> {
+        const fetchSeries = this.sessions.get(sessionId)?.req.fetchSeries;
         if (!fetchSeries) {
             this.post({ kind: 'fetchSeriesResult', reqId, bars: [] });
             return;
@@ -338,6 +358,30 @@ export class PineWorkerEngine implements ScriptingEngine {
             this.post({ kind: 'fetchSeriesResult', reqId, bars: await fetchSeries(symbol, timeframe, range) });
         } catch (err) {
             this.post({ kind: 'fetchSeriesResult', reqId, error: err instanceof Error ? err.message : String(err), ...(isSeriesRefusal(err) ? { refusal: refusalFields(err) } : {}) });
+        }
+    }
+
+    private abortMarketTime(entry: SessionEntry): void {
+        if (!entry.marketTimeRequests) return;
+        for (const abort of entry.marketTimeRequests.values()) abort.abort();
+        entry.marketTimeRequests.clear();
+    }
+
+    private async serveMarketTime(msg: Extract<WorkerToMain, { kind: 'fetchMarketTime' }>): Promise<void> {
+        const { sessionId, reqId, request } = msg;
+        const requests = this.sessions.get(sessionId)?.marketTimeRequests;
+        if (!requests || !this.marketTime) return;
+        const abort = new AbortController();
+        requests.set(reqId, abort);
+        try {
+            const snapshot = await this.marketTime({ ...request, signal: abort.signal });
+            if (!abort.signal.aborted) this.post({ kind: 'fetchMarketTimeResult', reqId, snapshot });
+        } catch (err) {
+            if (!abort.signal.aborted) {
+                this.post({ kind: 'fetchMarketTimeResult', reqId, error: err instanceof Error ? err.message : String(err) });
+            }
+        } finally {
+            requests.delete(reqId);
         }
     }
 

@@ -13,6 +13,7 @@ import { snapshotFromCtx } from '../pinets/contextSnapshot';
 import { isSeriesRefusal, refusalError, refusalFields, rememberRefusals } from '../pinets/refusals';
 import type { OHLCV } from '@luxalgo/vela/plugin';
 import type { InputValue } from '@luxalgo/vela/plugin';
+import type { MarketTimeSnapshot, MarketTimeSource } from 'pinets';
 import type { PreparedScript, ExecutionMarket, VisibleBarRange, FetchSeries } from '@luxalgo/vela/plugin';
 import type { FootprintBar, FootprintSource } from '../pinets/footprints';
 import type { MainToWorker, WorkerToMain } from './protocol';
@@ -64,6 +65,8 @@ interface Session {
     stream: LiveStreamHandle | null;
     /** The main thread's footprint source, proxied — undefined when the engine has none. */
     footprints: FootprintSource | undefined;
+    marketTime?: MarketTimeSource;
+    marketTimeAbort?: AbortController;
     /** The proxied gateway, per session: a series the source refused is never asked for again. */
     fetchSeries: FetchSeries;
 }
@@ -77,6 +80,7 @@ function errorMessage(sessionId: number, err: unknown): WorkerToMain {
 const sessions = new Map<number, Session>();
 const pendingFetch = new Map<number, { resolve: (bars: OHLCV[]) => void; reject: (err: Error) => void }>();
 const pendingFootprints = new Map<number, { resolve: (bars: FootprintBar[]) => void; reject: (err: Error) => void }>();
+const pendingMarketTime = new Map<number, (result: Extract<MainToWorker, { kind: 'fetchMarketTimeResult' }>) => void>();
 const pendingImports = new Map<number, { resolve: (source: string | null) => void; reject: (err: Error) => void }>();
 let fetchReqId = 0;
 
@@ -85,12 +89,14 @@ let fetchReqId = 0;
  * secondary fetch (request.security) round-trips there as a request/response pair.
  * PineTS awaits the provider's getMarketData, so awaiting this round-trip is fine.
  */
-const fetchSeries: FetchSeries = (symbol, timeframe, range) =>
-    new Promise<OHLCV[]>((resolve, reject) => {
-        const reqId = ++fetchReqId;
-        pendingFetch.set(reqId, { resolve, reject });
-        post({ kind: 'fetchSeries', reqId, symbol, timeframe, range });
-    });
+const fetchSeriesFor =
+    (sessionId: number): FetchSeries =>
+    (symbol, timeframe, range) =>
+        new Promise<OHLCV[]>((resolve, reject) => {
+            const reqId = ++fetchReqId;
+            pendingFetch.set(reqId, { resolve, reject });
+            post({ kind: 'fetchSeries', reqId, sessionId, symbol, timeframe, range });
+        });
 
 /**
  * Worker-side footprint source of one session: the same request/response pattern as
@@ -105,6 +111,27 @@ const fetchFootprintsFor =
             const reqId = ++fetchReqId;
             pendingFootprints.set(reqId, { resolve, reject });
             post({ kind: 'fetchFootprints', reqId, sessionId, symbol, timeframe, range });
+        });
+
+const fetchMarketTimeFor =
+    (sessionId: number): MarketTimeSource =>
+    ({ signal, ...request }) =>
+        new Promise<MarketTimeSnapshot | undefined>((resolve, reject) => {
+            signal?.throwIfAborted();
+            const reqId = ++fetchReqId;
+            const cancel = (): void => {
+                pendingMarketTime.delete(reqId);
+                post({ kind: 'cancelMarketTime', reqId, sessionId });
+                reject(new DOMException('Market time request was aborted', 'AbortError'));
+            };
+            pendingMarketTime.set(reqId, (result) => {
+                pendingMarketTime.delete(reqId);
+                signal?.removeEventListener('abort', cancel);
+                if (result.error !== undefined) reject(new Error(result.error));
+                else resolve(result.snapshot);
+            });
+            signal?.addEventListener('abort', cancel, { once: true });
+            post({ kind: 'fetchMarketTime', reqId, sessionId, request });
         });
 
 /**
@@ -159,6 +186,7 @@ function startStream(s: Session): void {
         market: () => s.market,
         fetchSeries: s.fetchSeries,
         footprints: s.footprints,
+        marketTime: s.marketTime,
         visibleRange: s.visibleRange,
         onModel: (model) => {
             if (!s.stopped) post({ kind: 'model', sessionId: s.id, model });
@@ -184,6 +212,8 @@ async function runSession(s: Session): Promise<void> {
             props: s.props,
             fetchSeries: s.fetchSeries,
             footprints: s.footprints,
+            marketTime: s.marketTime,
+            signal: s.marketTimeAbort?.signal,
         });
         if (s.stopped) return;
         post({ kind: 'reactsToViewport', sessionId: s.id, value: outcome.reactsToViewport });
@@ -195,7 +225,7 @@ async function runSession(s: Session): Promise<void> {
         if (outcome.model) post({ kind: 'model', sessionId: s.id, model: outcome.model });
         post({ kind: 'done', sessionId: s.id });
     } catch (err) {
-        post(errorMessage(s.id, err));
+        if (!s.stopped) post(errorMessage(s.id, err));
     }
 }
 
@@ -225,7 +255,9 @@ ctx.addEventListener('message', (event) => {
                 stream: null,
                 lastCtx: null,
                 footprints: msg.footprints ? fetchFootprintsFor(msg.sessionId) : undefined,
-                fetchSeries: rememberRefusals(fetchSeries),
+                marketTime: msg.marketTime ? fetchMarketTimeFor(msg.sessionId) : undefined,
+                marketTimeAbort: msg.marketTime && msg.mode !== 'live' ? new AbortController() : undefined,
+                fetchSeries: rememberRefusals(fetchSeriesFor(msg.sessionId)),
             };
             sessions.set(s.id, s);
             if (s.mode === 'live') {
@@ -296,6 +328,7 @@ ctx.addEventListener('message', (event) => {
             if (s) {
                 s.stopped = true;
                 s.stream?.stop(); // null-safe: a deferred live session never started
+                s.marketTimeAbort?.abort();
             }
             sessions.delete(msg.sessionId);
             return;
@@ -316,6 +349,9 @@ ctx.addEventListener('message', (event) => {
             else p.resolve(msg.bars ?? []);
             return;
         }
+        case 'fetchMarketTimeResult':
+            pendingMarketTime.get(msg.reqId)?.(msg);
+            return;
         case 'resolveImportResult': {
             const p = pendingImports.get(msg.reqId);
             if (!p) return;

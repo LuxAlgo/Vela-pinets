@@ -9,6 +9,7 @@ import type {
 } from '@luxalgo/vela/plugin';
 import type { OHLCV } from '@luxalgo/vela/plugin';
 import type { InputValue } from '@luxalgo/vela/plugin';
+import type { MarketTimeSource } from 'pinets';
 import {
     preparePineWithLibraries,
     indicatorFor,
@@ -52,6 +53,8 @@ export interface PineEngineOptions {
      * surface. Absent ≡ `request.footprint()` answers `na` on every bar.
      */
     footprints?: FootprintSource;
+    /** Batched trading-day and period windows for Pine time built-ins. */
+    marketTime?: MarketTimeSource;
     /**
      * Where the libraries of `import <user>/<library>/<version>` statements come from.
      * Asked at prepare for each library a script imports (and theirs); a script importing
@@ -74,12 +77,14 @@ export class PineEngine implements ScriptingEngine {
     private readonly defaultProps: Record<string, InputValue> | undefined;
     private readonly propsVisibility: PropsFilter;
     private readonly footprints: FootprintSource | undefined;
+    private readonly marketTime: MarketTimeSource | undefined;
     private readonly importResolver: PineLibraryResolver | undefined;
 
     constructor(opts: PineEngineOptions = {}) {
         this.defaultProps = opts.defaultProps;
         this.propsVisibility = opts.props ?? 'all';
         this.footprints = opts.footprints;
+        this.marketTime = opts.marketTime;
         this.importResolver = opts.importResolver;
     }
 
@@ -108,6 +113,7 @@ export class PineEngine implements ScriptingEngine {
             let started = false;
 
             const start = (): void => {
+                if (stopped) return;
                 started = true;
                 stream?.stop();
                 watch?.runStarted(true);
@@ -121,6 +127,7 @@ export class PineEngine implements ScriptingEngine {
                     market: () => req.market,
                     fetchSeries,
                     footprints,
+                    marketTime: this.marketTime,
                     visibleRange,
                     onModel: (m) => {
                         if (!stopped) handlers.onModel(m);
@@ -182,6 +189,7 @@ export class PineEngine implements ScriptingEngine {
         let deferred = req.historyState === 'backfill';
         let lastCtx: unknown = null;
         let running = false;
+        const abort = this.marketTime ? new AbortController() : undefined;
         const runOnce = async (): Promise<void> => {
             if (stopped) return;
             running = true;
@@ -198,6 +206,8 @@ export class PineEngine implements ScriptingEngine {
                     props,
                     fetchSeries,
                     footprints,
+                    marketTime: this.marketTime,
+                    signal: abort?.signal,
                 });
                 if (stopped) return;
                 lastCtx = outcome.ctx;
@@ -210,7 +220,7 @@ export class PineEngine implements ScriptingEngine {
                 if (outcome.model) handlers.onModel(outcome.model);
                 handlers.onDone?.();
             } catch (err) {
-                handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
+                if (!stopped) handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
             } finally {
                 watch?.runEnded();
             }
@@ -225,6 +235,7 @@ export class PineEngine implements ScriptingEngine {
                 Promise.resolve(lastCtx === null ? null : snapshotFromCtx(lastCtx, running ? 'computing' : 'idle', select)),
             stop: () => {
                 stopped = true;
+                abort?.abort();
                 watch?.stop();
             },
             update: (next, nextProps) => {

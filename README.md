@@ -159,6 +159,28 @@ if ta.crossover(close, ta.sma(close, 20))
 themselves. `props` gates which scripts publish the schema — `'strategy'` gives
 strategies a Properties tab while plain indicators keep an inputs-only dialog.
 
+## Market time
+
+Pass a `marketTime` source to either engine to supply trading-day and higher-timeframe
+period windows for Pine time built-ins. The source receives the executing ticker,
+timeframe, effective session, and a half-open range of raw candle timestamps in epoch
+milliseconds. The worker engine calls the source on the main thread and aborts
+outstanding requests when the session stops. Candle timestamps stay as supplied.
+The option and market-time type exports require a PineTS build with market-time support.
+
+```ts
+import { PineWorkerEngine, type MarketTimeSource } from '@luxalgo/vela-pinets';
+
+const marketTime: MarketTimeSource = async (request) => calendar.load(request);
+const engine = new PineWorkerEngine({ marketTime });
+```
+
+Return `undefined` to use PineTS's built-in time calculations for that dataset. A
+snapshot can supply trading days, period windows keyed by Pine timeframe, or both.
+Each supplied table declares which candle timestamps its windows cover.
+An explicit Pine ticker session takes priority. Requests for the chart's ticker
+inherit its session, and other tickers use their provider's default session.
+
 ## Volume footprints (`request.footprint()`)
 
 Vela owns bars, not order flow, so Pine's `request.footprint()` needs a host-supplied

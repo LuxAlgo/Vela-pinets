@@ -2,6 +2,15 @@
 
 All notable changes to Vela-pinets, newest first.
 
+## [Unreleased]
+
+### Added
+
+- **Use market calendars in Pine time calculations.** Both engines accept a
+  `marketTime` source for trading days and higher-timeframe period boundaries.
+  Secondary series use their exchange-qualified ticker and follow the session
+  selected by the Pine script and chart.
+
 ## [v0.3.6]
 
 ### Changed
