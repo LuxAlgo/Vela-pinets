@@ -171,8 +171,8 @@ export function seriesEnd(klines: readonly PineKline[], tf: string | undefined):
 }
 
 /** True when PineTS is asking for the chart's own series (served in-memory) — addressed by {@link chartTickerOf}. */
-export function isChartSeries(sym: string | undefined, tf: string | undefined, market: ExecutionMarket): boolean {
-    return (sym == null || sym === chartTickerOf(market)) && (tf == null || tf === market.timeframe);
+export function isChartSeries(sym: string | undefined, tf: string | undefined, market: ExecutionMarket, session?: string): boolean {
+    return (sym == null || sym === chartTickerOf(market)) && (tf == null || tf === market.timeframe) && (session == null || session === market.session);
 }
 
 /** Pine's `syminfo` for the market's own symbol (`sym` omitted) or another one: the feed's

@@ -2,6 +2,16 @@
 
 All notable changes to Vela-pinets, newest first.
 
+## [Unreleased]
+
+### Added
+
+- **Use market calendars in Pine time calculations.** Both engines accept a
+  `marketTime` source for trading days and higher-timeframe period boundaries, with the
+  market-time types exported directly from `@luxalgo/vela-pinets`. Secondary series
+  preserve the session selected by the Pine script and chart, and static runs serialize
+  and cancel superseded work cleanly.
+
 ## [v0.3.8]
 
 ### Added

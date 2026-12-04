@@ -161,6 +161,30 @@ if ta.crossover(close, ta.sma(close, 20))
 themselves. `props` gates which scripts publish the schema — `'strategy'` gives
 strategies a Properties tab while plain indicators keep an inputs-only dialog.
 
+## Market time
+
+Pass a `marketTime` source to either engine to supply trading-day and higher-timeframe
+period windows for Pine time built-ins. The source receives the executing ticker,
+timeframe, effective session, and a half-open range of raw candle timestamps in epoch
+milliseconds. The worker engine calls the source on the main thread and aborts
+outstanding requests when a run is superseded or the session stops. Candle timestamps
+stay as supplied. The market-time types are exported by this package regardless of the
+installed PineTS version; runtime calendar loading requires a PineTS build with
+market-time support.
+
+```ts
+import { PineWorkerEngine, type MarketTimeSource } from '@luxalgo/vela-pinets';
+
+const marketTime: MarketTimeSource = async (request) => calendar.load(request);
+const engine = new PineWorkerEngine({ marketTime });
+```
+
+Return `undefined` to use PineTS's built-in time calculations for that dataset. A
+snapshot can supply trading days, period windows keyed by Pine timeframe, or both.
+Each supplied table declares which candle timestamps its windows cover.
+An explicit Pine ticker session takes priority. Requests for the chart's ticker
+inherit its session, and other tickers use their provider's default session.
+
 ## Volume footprints (`request.footprint()`)
 
 Vela owns bars, not order flow, so Pine's `request.footprint()` needs a host-supplied
@@ -256,7 +280,7 @@ Holidays and early closes are not accounted for.
 | `seriesEnd(klines, timeframe)` | When the last bar closes, or `undefined` if that is not known. |
 | `syminfoForSymbol(market, symbol?)` | Pine's `syminfo` for the market's symbol, or a placeholder for another one. |
 | `chartTickerOf(market)` | The ticker PineTS must be given for the chart's own series (`SYM;heikinashi` on Heikin Ashi). |
-| `isChartSeries(symbol, timeframe, market)` | Whether a PineTS data request is for the chart's own series, or for another one a script asked for. |
+| `isChartSeries(symbol, timeframe, market, session?)` | Whether a PineTS data request is for the chart's own series (and session, when provided), or for another one a script asked for. |
 
 The last three help when you write a PineTS data provider rather than pass an array.
 This entry loads neither `pinets` nor the worker, so importing it does not pull in the

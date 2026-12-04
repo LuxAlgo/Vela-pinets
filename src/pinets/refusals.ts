@@ -48,7 +48,7 @@ export function refusalError(message: string, fields: SeriesRefusal): Error & Se
 
 /**
  * A session's gateway that asks the source only once for a series it refused: the refusal
- * is remembered per (symbol, timeframe) and every later request for that series rejects
+ * is remembered per (symbol, timeframe, session) and every later request for that series rejects
  * with it straight away. A static session re-runs the script on every tick, so without this
  * each run would ask the source again for a series it will never serve. Any other failure,
  * and an empty answer, is not remembered: the next run asks again.
@@ -59,7 +59,7 @@ export function rememberRefusals(fetchSeries: FetchSeries | undefined): FetchSer
     if (!fetchSeries) return undefined;
     const refused = new Map<string, Error & SeriesRefusal>();
     return async (symbol, timeframe, range) => {
-        const key = `${symbol}\u0000${timeframe}`;
+        const key = JSON.stringify([symbol, timeframe, range.session]);
         const known = refused.get(key);
         if (known) throw known;
         try {

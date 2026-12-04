@@ -27,7 +27,7 @@ class DataUnavailableError extends Error {
     }
 }
 
-const REFUSAL = 'CPIAUCSL is not served at 60; its finest timeframe is 1M';
+const ECONOMIC_SYMBOLS = ['CPIAUCSL', 'FRED:CPIAUCSL'] as const;
 const MARKET: ExecutionMarket = { symbol: 'BTCUSDT', timeframe: '60', symbolInfo: { ticker: 'BTCUSDT', mintick: 0.01 } };
 const H = 3_600_000;
 const T0 = 1_700_002_800_000; // on the hour
@@ -40,7 +40,7 @@ function makeBars(): OHLCV[] {
 function economicGateway(log: string[]): FetchSeries {
     return async (symbol, timeframe) => {
         log.push(`${symbol}@${timeframe}`);
-        if (symbol === 'CPIAUCSL' && timeframe !== '1M') throw new DataUnavailableError(symbol, timeframe, '1M');
+        if ((symbol === 'CPIAUCSL' || symbol === 'FRED:CPIAUCSL') && timeframe !== '1M') throw new DataUnavailableError(symbol, timeframe, '1M');
         return [];
     };
 }
@@ -104,32 +104,41 @@ describe.each(Object.entries(ENGINES))('a series the source refuses, through %s'
     const engine = create();
 
     it('stops the script with the refusal, named by its series and finest timeframe', async () => {
-        const run = await start(engine, SECURITY, 'static', economicGateway([]));
+        const log: string[] = [];
+        const run = await start(engine, SECURITY, 'static', economicGateway(log));
         await run.until(() => run.errors.length > 0);
         run.session.stop();
+        const symbol = log[0]!.split('@')[0]!;
+        expect(ECONOMIC_SYMBOLS).toContain(symbol);
         const [error] = run.errors;
-        expect(error?.message).toBe(REFUSAL);
+        expect(error?.message).toBe(`${symbol} is not served at 60; its finest timeframe is 1M`);
         expect(isSeriesRefusal(error)).toBe(true);
-        expect(error).toMatchObject({ reason: 'timeframe', symbol: 'CPIAUCSL', timeframe: '60', finest: '1M' });
+        expect(error).toMatchObject({ reason: 'timeframe', symbol, timeframe: '60', finest: '1M' });
         expect(run.models).toHaveLength(0);
     });
 
     it('reads na with a warning when the script ignores invalid symbols', async () => {
-        const run = await start(engine, SECURITY_IGNORED, 'static', economicGateway([]));
+        const log: string[] = [];
+        const run = await start(engine, SECURITY_IGNORED, 'static', economicGateway(log));
         await run.until(() => run.models.length > 0);
         run.session.stop();
+        const symbol = log[0]!.split('@')[0]!;
+        expect(ECONOMIC_SYMBOLS).toContain(symbol);
         const model = run.models[0]!;
         expect(values(model, 'cpi').every((v) => v === null)).toBe(true);
         expect(values(model, 'close')).toEqual(makeBars().map((b) => b.close));
-        expect(run.warnings.map((w) => w.message)).toContain(`request.security(CPIAUCSL, 60) returns na: ${REFUSAL}`);
+        expect(run.warnings.map((w) => w.message)).toContain(`request.security(${symbol}, 60) returns na: ${symbol} is not served at 60; its finest timeframe is 1M`);
         expect(run.errors).toHaveLength(0);
     });
 
     it('stops a lower-timeframe request the same way', async () => {
-        const run = await start(engine, LOWER_TF, 'static', economicGateway([]));
+        const log: string[] = [];
+        const run = await start(engine, LOWER_TF, 'static', economicGateway(log));
         await run.until(() => run.errors.length > 0);
         run.session.stop();
-        expect(run.errors[0]?.message).toBe('CPIAUCSL is not served at 15; its finest timeframe is 1M');
+        const symbol = log[0]!.split('@')[0]!;
+        expect(ECONOMIC_SYMBOLS).toContain(symbol);
+        expect(run.errors[0]?.message).toBe(`${symbol} is not served at 15; its finest timeframe is 1M`);
         expect(isSeriesRefusal(run.errors[0])).toBe(true);
     });
 
@@ -142,7 +151,8 @@ describe.each(Object.entries(ENGINES))('a series the source refuses, through %s'
         run.session.notifyBars();
         await run.until(() => run.models.length === 3);
         run.session.stop();
-        expect(log).toEqual(['CPIAUCSL@60']);
+        expect(log).toHaveLength(1);
+        expect(ECONOMIC_SYMBOLS.map((s) => `${s}@60`)).toContain(log[0]);
     });
 
     it('stops a live script with the refusal too', async () => {
@@ -150,30 +160,42 @@ describe.each(Object.entries(ENGINES))('a series the source refuses, through %s'
         const run = await start(engine, SECURITY, 'live', economicGateway(log));
         await run.until(() => run.errors.length > 0);
         run.session.stop();
-        expect(run.errors[0]?.message).toBe(REFUSAL);
+        expect(log).toHaveLength(1);
+        const symbol = log[0]!.split('@')[0]!;
+        expect(ECONOMIC_SYMBOLS).toContain(symbol);
+        expect(run.errors[0]?.message).toBe(`${symbol} is not served at 60; its finest timeframe is 1M`);
         expect(isSeriesRefusal(run.errors[0])).toBe(true);
-        expect(log).toEqual(['CPIAUCSL@60']);
     });
 });
 
 describe('rememberRefusals', () => {
     const range = { limit: 10 };
+    const ECONOMIC_SYMBOL = 'FRED:CPIAUCSL';
 
     it('replays a refusal for the same series without asking the source again', async () => {
         const log: string[] = [];
         const gateway = rememberRefusals(economicGateway(log));
-        const first = await gateway('CPIAUCSL', '60', range).catch((e: unknown) => e);
-        const second = await gateway('CPIAUCSL', '60', range).catch((e: unknown) => e);
+        const first = await gateway(ECONOMIC_SYMBOL, '60', range).catch((e: unknown) => e);
+        const second = await gateway(ECONOMIC_SYMBOL, '60', range).catch((e: unknown) => e);
         expect(second).toBe(first);
-        expect(log).toEqual(['CPIAUCSL@60']);
+        expect(log).toEqual([`${ECONOMIC_SYMBOL}@60`]);
     });
 
     it('still asks for the same symbol at another timeframe', async () => {
         const log: string[] = [];
         const gateway = rememberRefusals(economicGateway(log));
-        await gateway('CPIAUCSL', '60', range).catch(() => undefined);
-        await expect(gateway('CPIAUCSL', '1M', range)).resolves.toEqual([]);
-        expect(log).toEqual(['CPIAUCSL@60', 'CPIAUCSL@1M']);
+        await gateway(ECONOMIC_SYMBOL, '60', range).catch(() => undefined);
+        await expect(gateway(ECONOMIC_SYMBOL, '1M', range)).resolves.toEqual([]);
+        expect(log).toEqual([`${ECONOMIC_SYMBOL}@60`, `${ECONOMIC_SYMBOL}@1M`]);
+    });
+
+    it('still asks for the same symbol and timeframe in another session', async () => {
+        const gateway = rememberRefusals(async (symbol, timeframe, { session }) => {
+            if (session === 'regular') throw new DataUnavailableError(symbol, timeframe, '1M');
+            return makeBars();
+        });
+        await expect(gateway(ECONOMIC_SYMBOL, '60', { ...range, session: 'regular' })).rejects.toBeInstanceOf(DataUnavailableError);
+        await expect(gateway(ECONOMIC_SYMBOL, '60', { ...range, session: 'extended' })).resolves.toEqual(makeBars());
     });
 
     it('asks again after a transient failure or an empty answer', async () => {

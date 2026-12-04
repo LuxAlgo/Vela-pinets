@@ -12,5 +12,16 @@ export type { PineLibraryResolver, PineLibraryImport } from './pinets/runtime';
 // `footprints` option): the shapes PineTS consumes, declared here so hosts type
 // against this package alone.
 export type { FootprintSource, FootprintBar, FootprintLevel, FootprintRange } from './pinets/footprints';
+// The host-facing market-calendar seam behind Pine time built-ins (both engines'
+// `marketTime` option): declared here so hosts type against this package alone.
+export type {
+    MarketTimeSource,
+    MarketTimeRequest,
+    MarketTimeSnapshot,
+    MarketTimeRange,
+    MarketTimeCoverage,
+    MarketTradingDay,
+    MarketTimePeriod,
+} from './pinets/marketTime';
 export { PineWorkerEngine } from './pinets-worker/PineWorkerEngine';
 export type { PineWorkerOptions } from './pinets-worker/PineWorkerEngine';

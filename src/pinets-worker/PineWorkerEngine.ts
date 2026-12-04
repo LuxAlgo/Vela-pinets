@@ -10,6 +10,7 @@ import type {
 import type { OHLCV } from '@luxalgo/vela/plugin';
 import type { BarRange } from '@luxalgo/vela/plugin';
 import type { InputValue } from '@luxalgo/vela/plugin';
+import type { MarketTimeSource } from '../pinets/marketTime';
 import type { MainToWorker, WorkerToMain, WorkerLike } from './protocol';
 import type { PineLibraryImport, PineLibraryResolver, PropsFilter } from '../pinets/runtime';
 import { watchFootprints, type FootprintRange, type FootprintSource, type FootprintWatch } from '../pinets/footprints';
@@ -50,6 +51,8 @@ export interface PineWorkerOptions {
      * like `fetchSeries`). Absent ≡ `request.footprint()` answers `na` on every bar.
      */
     footprints?: FootprintSource;
+    /** Batched trading-day and period windows for Pine time built-ins. Runs on the main thread. */
+    marketTime?: MarketTimeSource;
     /**
      * Where the libraries of `import <user>/<library>/<version>` statements come from.
      * Runs on the main thread: the worker asks it at prepare for each library a script
@@ -84,6 +87,8 @@ interface SessionEntry {
     lastSentTime: number;
     /** The session's link to the engine's footprint source: a change there re-runs the session. */
     footprints?: FootprintWatch;
+    /** Abort controllers for this session's in-flight market-time source calls. */
+    marketTimeRequests?: Map<number, AbortController>;
 }
 
 /**
@@ -109,6 +114,7 @@ export class PineWorkerEngine implements ScriptingEngine {
     private readonly defaultProps: Record<string, InputValue> | undefined;
     private readonly propsVisibility: PropsFilter | undefined;
     private readonly footprints: FootprintSource | undefined;
+    private readonly marketTime: MarketTimeSource | undefined;
     private readonly importResolver: PineLibraryResolver | undefined;
     private readonly prepares = new Map<number, { resolve: (p: PreparedScript) => void; reject: (e: Error) => void }>();
     private readonly sessions = new Map<number, SessionEntry>();
@@ -121,6 +127,7 @@ export class PineWorkerEngine implements ScriptingEngine {
         this.defaultProps = opts.defaultProps;
         this.propsVisibility = opts.props;
         this.footprints = opts.footprints;
+        this.marketTime = opts.marketTime;
         this.importResolver = opts.importResolver;
     }
 
@@ -148,6 +155,7 @@ export class PineWorkerEngine implements ScriptingEngine {
         // More footprint history re-runs the session the way a completed backfill does: a
         // fresh full snapshot, coalesced behind a static run in flight, a restarted stream.
         if (this.footprints) entry.footprints = watchFootprints(this.footprints, () => this.notifyBars(sessionId, 'complete'));
+        if (this.marketTime) entry.marketTimeRequests = new Map();
         if (mode === 'live') entry.footprints?.runStarted(true);
         this.sessions.set(sessionId, entry);
         const msg: MainToWorker = {
@@ -162,6 +170,7 @@ export class PineWorkerEngine implements ScriptingEngine {
             mode,
             historyState: req.historyState,
             ...(this.footprints ? { footprints: true as const } : {}),
+            ...(this.marketTime ? { marketTime: true as const } : {}),
         };
         // Live messages never enter the pending-run bookkeeping — the stream acks nothing.
         if (mode === 'live') this.post(msg);
@@ -174,9 +183,10 @@ export class PineWorkerEngine implements ScriptingEngine {
                     this.post({ kind: 'getContext', sessionId, reqId, select });
                 }),
             stop: () => {
-                this.post({ kind: 'stop', sessionId });
-                entry.footprints?.stop();
                 this.sessions.delete(sessionId);
+                this.abortMarketTime(entry);
+                entry.footprints?.stop();
+                this.worker?.postMessage({ kind: 'stop', sessionId });
             },
             update: (inputs, props) => {
                 const msg: MainToWorker = { kind: 'update', sessionId, inputs, ...(props ? { props } : {}) };
@@ -253,6 +263,19 @@ export class PineWorkerEngine implements ScriptingEngine {
     terminate(): void {
         this.worker?.terminate();
         this.worker = null;
+        const sessions = [...this.sessions.values()];
+        this.sessions.clear();
+        for (const entry of sessions) {
+            this.abortMarketTime(entry);
+            entry.footprints?.stop();
+        }
+        const prepares = [...this.prepares.values()];
+        this.prepares.clear();
+        const err = new Error('PineWorkerEngine terminated');
+        for (const p of prepares) p.reject(err);
+        const contextWaits = [...this.contextWaits.values()];
+        this.contextWaits.clear();
+        for (const waiter of contextWaits) waiter(null);
     }
 
     private barsOf(req: ExecutionRequest): OHLCV[] {
@@ -261,8 +284,11 @@ export class PineWorkerEngine implements ScriptingEngine {
 
     private workerInstance(): WorkerLike {
         if (!this.worker) {
-            this.worker = this.spawn();
-            this.worker.addEventListener('message', (e) => this.onMessage(e.data as WorkerToMain));
+            const worker = this.spawn();
+            this.worker = worker;
+            worker.addEventListener('message', (e) => {
+                if (this.worker === worker) this.onMessage(e.data as WorkerToMain, worker);
+            });
         }
         return this.worker;
     }
@@ -271,7 +297,11 @@ export class PineWorkerEngine implements ScriptingEngine {
         this.workerInstance().postMessage(msg);
     }
 
-    private onMessage(msg: WorkerToMain): void {
+    private reply(worker: WorkerLike | null, msg: MainToWorker): void {
+        if (worker && this.worker === worker) worker.postMessage(msg);
+    }
+
+    private onMessage(msg: WorkerToMain, worker: WorkerLike): void {
         switch (msg.kind) {
             case 'prepared': {
                 const p = this.prepares.get(msg.reqId);
@@ -297,7 +327,7 @@ export class PineWorkerEngine implements ScriptingEngine {
                 this.sessions.get(msg.sessionId)?.footprints?.runEnded();
                 return;
             case 'done':
-                this.sessions.get(msg.sessionId)?.handlers.onDone?.();
+                if (!msg.cancelled) this.sessions.get(msg.sessionId)?.handlers.onDone?.();
                 this.runFinished(msg.sessionId);
                 return;
             case 'reactsToViewport': {
@@ -306,13 +336,23 @@ export class PineWorkerEngine implements ScriptingEngine {
                 return;
             }
             case 'fetchSeries':
-                void this.serveFetch(msg.reqId, msg.symbol, msg.timeframe, msg.range);
+                void this.serveFetch(worker, msg.reqId, msg.sessionId, msg.symbol, msg.timeframe, msg.range);
                 return;
             case 'fetchFootprints':
-                void this.serveFootprints(msg.reqId, msg.sessionId, msg.symbol, msg.timeframe, msg.range);
+                void this.serveFootprints(worker, msg.reqId, msg.sessionId, msg.symbol, msg.timeframe, msg.range);
                 return;
+            case 'fetchMarketTime':
+                void this.serveMarketTime(worker, msg);
+                return;
+            case 'cancelMarketTime': {
+                const requests = this.sessions.get(msg.sessionId)?.marketTimeRequests;
+                const abort = requests?.get(msg.reqId);
+                requests?.delete(msg.reqId);
+                abort?.abort();
+                return;
+            }
             case 'resolveImport':
-                void this.serveImport(msg.reqId, msg.path, msg.info);
+                void this.serveImport(worker, msg.reqId, msg.path, msg.info);
                 return;
             case 'contextResult': {
                 const waiter = this.contextWaits.get(msg.reqId);
@@ -323,21 +363,44 @@ export class PineWorkerEngine implements ScriptingEngine {
         }
     }
 
-    /**
-     * Answer a worker's secondary-fetch request via the orchestrator's gateway. Any
-     * live session's `fetchSeries` works — they all route to the same chart-level
-     * cache-backed gateway (same provider, neutral by (symbol, timeframe)).
-     */
-    private async serveFetch(reqId: number, symbol: string, timeframe: string, range: BarRange): Promise<void> {
-        const fetchSeries = [...this.sessions.values()].find((s) => s.req.fetchSeries)?.req.fetchSeries;
+    /** Answer a worker's secondary fetch through the requesting session's gateway. */
+    private async serveFetch(worker: WorkerLike, reqId: number, sessionId: number, symbol: string, timeframe: string, range: BarRange): Promise<void> {
+        const fetchSeries = this.sessions.get(sessionId)?.req.fetchSeries;
         if (!fetchSeries) {
-            this.post({ kind: 'fetchSeriesResult', reqId, bars: [] });
+            this.reply(worker, { kind: 'fetchSeriesResult', reqId, bars: [] });
             return;
         }
         try {
-            this.post({ kind: 'fetchSeriesResult', reqId, bars: await fetchSeries(symbol, timeframe, range) });
+            this.reply(worker, { kind: 'fetchSeriesResult', reqId, bars: await fetchSeries(symbol, timeframe, range) });
         } catch (err) {
-            this.post({ kind: 'fetchSeriesResult', reqId, error: err instanceof Error ? err.message : String(err), ...(isSeriesRefusal(err) ? { refusal: refusalFields(err) } : {}) });
+            this.reply(worker, { kind: 'fetchSeriesResult', reqId, error: err instanceof Error ? err.message : String(err), ...(isSeriesRefusal(err) ? { refusal: refusalFields(err) } : {}) });
+        }
+    }
+
+    private abortMarketTime(entry: SessionEntry): void {
+        if (!entry.marketTimeRequests) return;
+        for (const abort of entry.marketTimeRequests.values()) abort.abort();
+        entry.marketTimeRequests.clear();
+    }
+
+    private async serveMarketTime(worker: WorkerLike, msg: Extract<WorkerToMain, { kind: 'fetchMarketTime' }>): Promise<void> {
+        const { sessionId, reqId, request } = msg;
+        const requests = this.sessions.get(sessionId)?.marketTimeRequests;
+        if (!requests || !this.marketTime) {
+            this.reply(worker, { kind: 'fetchMarketTimeResult', reqId });
+            return;
+        }
+        const abort = new AbortController();
+        requests.set(reqId, abort);
+        try {
+            const snapshot = await this.marketTime({ ...request, signal: abort.signal });
+            if (!abort.signal.aborted) this.reply(worker, { kind: 'fetchMarketTimeResult', reqId, snapshot });
+        } catch (err) {
+            if (!abort.signal.aborted) {
+                this.reply(worker, { kind: 'fetchMarketTimeResult', reqId, error: err instanceof Error ? err.message : String(err) });
+            }
+        } finally {
+            requests.delete(reqId);
         }
     }
 
@@ -347,27 +410,27 @@ export class PineWorkerEngine implements ScriptingEngine {
      * host bug — answer empty rather than hang the script's await. So does the ask of a
      * session stopped meanwhile, whose run posts nothing.
      */
-    private async serveFootprints(reqId: number, sessionId: number, symbol: string, timeframe: string, range: FootprintRange): Promise<void> {
+    private async serveFootprints(worker: WorkerLike, reqId: number, sessionId: number, symbol: string, timeframe: string, range: FootprintRange): Promise<void> {
         const watch = this.sessions.get(sessionId)?.footprints;
         if (!watch) {
-            this.post({ kind: 'fetchFootprintsResult', reqId, bars: [] });
+            this.reply(worker, { kind: 'fetchFootprintsResult', reqId, bars: [] });
             return;
         }
         try {
-            this.post({ kind: 'fetchFootprintsResult', reqId, bars: await watch.ask(symbol, timeframe, range) });
+            this.reply(worker, { kind: 'fetchFootprintsResult', reqId, bars: await watch.ask(symbol, timeframe, range) });
         } catch (err) {
-            this.post({ kind: 'fetchFootprintsResult', reqId, error: err instanceof Error ? err.message : String(err) });
+            this.reply(worker, { kind: 'fetchFootprintsResult', reqId, error: err instanceof Error ? err.message : String(err) });
         }
     }
 
     /** Answer a worker's library request from the engine's `importResolver` (null: unknown library). */
-    private async serveImport(reqId: number, path: string, info: PineLibraryImport): Promise<void> {
+    private async serveImport(worker: WorkerLike, reqId: number, path: string, info: PineLibraryImport): Promise<void> {
         const resolver = this.importResolver;
         try {
             const source = !resolver ? null : typeof resolver === 'function' ? await resolver(path, info) : await resolver.resolve(path, info);
-            this.post({ kind: 'resolveImportResult', reqId, source: source ?? null });
+            this.reply(worker, { kind: 'resolveImportResult', reqId, source: source ?? null });
         } catch (err) {
-            this.post({ kind: 'resolveImportResult', reqId, error: err instanceof Error ? err.message : String(err) });
+            this.reply(worker, { kind: 'resolveImportResult', reqId, error: err instanceof Error ? err.message : String(err) });
         }
     }
 }
