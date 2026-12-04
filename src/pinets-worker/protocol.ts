@@ -2,6 +2,7 @@ import type { OHLCV } from '@luxalgo/vela/plugin';
 import type { InputValue } from '@luxalgo/vela/plugin';
 import type { IndicatorModel } from '@luxalgo/vela/plugin';
 import type { BarRange } from '@luxalgo/vela/plugin';
+import type { MarketTimeRequest, MarketTimeSnapshot } from 'pinets';
 import type { PreparedScript, ExecutionMarket, VisibleBarRange, EngineAlert, EngineWarning, ContextSelect, EngineContextSnapshot } from '@luxalgo/vela/plugin';
 import type { PineLibraryImport, PropsFilter } from '../pinets/runtime';
 import type { FootprintBar, FootprintRange } from '../pinets/footprints';
@@ -17,8 +18,9 @@ import type { SeriesRefusal } from '../pinets/refusals';
  * `fetchSeries` call becomes a request/response pair (the worker asks, the main
  * thread — which owns the cache + network — answers). The engine's `footprints`
  * source follows the same pattern: `execute` only flags that one exists, and each
- * `getFootprintData` call PineTS makes round-trips as `fetchFootprints`. So does the
- * engine's `importResolver`: `prepare` flags it, and each library the script imports is
+ * `getFootprintData` call PineTS makes round-trips as `fetchFootprints`. The
+ * `marketTime` source passes batch snapshots and sends cancellation separately.
+ * For the engine's `importResolver`, `prepare` flags it, and each library the script imports is
  * asked for as `resolveImport`; the sources then travel on the prepared token.
  *
  * A footprint source's change signal never crosses: the main thread hears it and
@@ -49,6 +51,8 @@ export type MainToWorker =
           historyState?: 'backfill' | 'complete';
           /** The engine holds a footprint source — the worker exposes `getFootprintData` and round-trips it. */
           footprints?: true;
+          /** The engine holds a market-time source. */
+          marketTime?: true;
       }
     | { kind: 'update'; sessionId: number; inputs: Record<string, InputValue>; props?: Record<string, InputValue> }
     | { kind: 'setVisibleRange'; sessionId: number; range: VisibleBarRange }
@@ -66,6 +70,7 @@ export type MainToWorker =
      *  its fields travel next to the message so the worker rebuilds the same refusal. */
     | { kind: 'fetchSeriesResult'; reqId: number; bars?: OHLCV[]; error?: string; refusal?: SeriesRefusal }
     | { kind: 'fetchFootprintsResult'; reqId: number; bars?: FootprintBar[]; error?: string }
+    | { kind: 'fetchMarketTimeResult'; reqId: number; snapshot?: MarketTimeSnapshot; error?: string }
     | { kind: 'resolveImportResult'; reqId: number; source?: string | null; error?: string };
 
 export type WorkerToMain =
@@ -78,9 +83,11 @@ export type WorkerToMain =
     | { kind: 'done'; sessionId: number }
     | { kind: 'reactsToViewport'; sessionId: number; value: boolean }
     | { kind: 'contextResult'; reqId: number; snapshot: EngineContextSnapshot | null }
-    | { kind: 'fetchSeries'; reqId: number; symbol: string; timeframe: string; range: BarRange }
+    | { kind: 'fetchSeries'; reqId: number; sessionId: number; symbol: string; timeframe: string; range: BarRange }
     /** `sessionId`: the asking session — the main thread subscribes it to the source's change signal. */
     | { kind: 'fetchFootprints'; reqId: number; sessionId: number; symbol: string; timeframe: string; range: FootprintRange }
+    | { kind: 'fetchMarketTime'; reqId: number; sessionId: number; request: Omit<MarketTimeRequest, 'signal'> }
+    | { kind: 'cancelMarketTime'; reqId: number; sessionId: number }
     | { kind: 'resolveImport'; reqId: number; path: string; info: PineLibraryImport };
 
 /** Minimal Worker surface the proxy needs — the real `Worker` satisfies it; tests inject a fake. */

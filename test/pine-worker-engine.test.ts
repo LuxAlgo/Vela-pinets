@@ -1,9 +1,10 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { PineWorkerEngine } from '../src/pinets-worker/PineWorkerEngine';
 import type { MainToWorker, WorkerToMain, WorkerLike } from '../src/pinets-worker/protocol';
 import type { PreparedScript, ExecutionRequest, ExecutionHandlers } from '@luxalgo/vela/plugin';
 import type { IndicatorModel } from '@luxalgo/vela/plugin';
 import type { OHLCV } from '@luxalgo/vela/plugin';
+import type { MarketTimeSource } from 'pinets';
 
 const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
 
@@ -270,18 +271,46 @@ describe('PineWorkerEngine (proxy)', () => {
         expect(fake.last('bars')!.bars).toHaveLength(1);
     });
 
-    it('serves a worker fetchSeries request via the request gateway', async () => {
+    it('serves a worker fetchSeries request via the requesting session gateway', async () => {
         const fake = new FakeWorker();
         const engine = new PineWorkerEngine({ createWorker: () => fake });
         const secBars = [bar(10), bar(11)];
-        let asked: { sym: string; tf: string } | null = null;
-        engine.execute(makeReq({ fetchSeries: async (sym, tf) => ((asked = { sym, tf }), secBars) }), { onModel: () => {} });
+        const first = vi.fn<NonNullable<ExecutionRequest['fetchSeries']>>(async () => []);
+        const second = vi.fn<NonNullable<ExecutionRequest['fetchSeries']>>(async () => secBars);
+        engine.execute(makeReq({ fetchSeries: first }), { onModel: () => {} });
+        engine.execute(makeReq({ fetchSeries: second }), { onModel: () => {} });
 
-        fake.reply({ kind: 'fetchSeries', reqId: 7, symbol: 'ETHUSDT', timeframe: '240', range: { limit: 100 } });
+        const range = { limit: 100, session: 'extended' };
+        fake.reply({ kind: 'fetchSeries', reqId: 7, sessionId: fake.last('execute')!.sessionId, symbol: 'ETHUSDT', timeframe: '240', range });
         await flush();
 
-        expect(asked).toEqual({ sym: 'ETHUSDT', tf: '240' });
+        expect(first).not.toHaveBeenCalled();
+        expect(second).toHaveBeenCalledWith('ETHUSDT', '240', range);
         expect(fake.last('fetchSeriesResult')).toMatchObject({ reqId: 7, bars: secBars });
+    });
+
+    it.each(['cancel', 'stop', 'terminate'])('aborts market-time requests on %s and drops late responses', async (action) => {
+        const fake = new FakeWorker();
+        let finish: (() => void) | undefined;
+        const marketTime = vi.fn<MarketTimeSource>(() => new Promise((resolve) => {
+            finish = () => resolve(undefined);
+        }));
+        const engine = new PineWorkerEngine({ createWorker: () => fake, marketTime });
+        const session = engine.execute(makeReq(), { onModel: () => {} });
+        const { sessionId } = fake.last('execute')!;
+        expect(fake.last('execute')?.marketTime).toBe(true);
+        const request = { tickerId: 'BTCUSDT', timeframe: '60', session: 'extended', from: 1, to: 3 };
+        fake.reply({ kind: 'fetchMarketTime', reqId: 4, sessionId, request });
+        expect(marketTime).toHaveBeenCalledWith({ ...request, signal: expect.any(AbortSignal) });
+
+        if (action === 'cancel') fake.reply({ kind: 'cancelMarketTime', reqId: 4, sessionId });
+        else if (action === 'stop') session.stop();
+        else engine.terminate();
+
+        expect(marketTime.mock.calls[0]?.[0].signal?.aborted).toBe(true);
+        finish?.();
+        await flush();
+        expect(fake.last('fetchMarketTimeResult')).toBeUndefined();
     });
 
     it('flags a footprint source on execute and serves the worker fetchFootprints round-trip from it', async () => {
