@@ -27,6 +27,13 @@ All notable changes to Vela-pinets, newest first.
   `CustomIndicatorListener`, `StorageLike`, `MaybePromise`, `AddCustomIndicatorOptions`,
   `ChartAddIndicatorLike`, consts `DEFAULT_CUSTOM_INDICATOR_LANGUAGE`,
   `DEFAULT_CUSTOM_INDICATOR_STORAGE_KEY`, `CUSTOM_INDICATOR_STORAGE_VERSION`.
+## [v0.3.6]
+
+### Changed
+
+- **Vela 0.11 is accepted as a peer.** `@luxalgo/vela` 0.11 adds a way to draw heatmap
+  cells and changes nothing the engines use. The package now installs beside it without a
+  peer-dependency conflict, and builds and is tested against Vela 0.11.0.
 
 ## [v0.3.5]
 
