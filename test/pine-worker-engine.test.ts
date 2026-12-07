@@ -4,6 +4,7 @@ import type { MainToWorker, WorkerToMain, WorkerLike } from '../src/pinets-worke
 import type { PreparedScript, ExecutionRequest, ExecutionHandlers } from '@luxalgo/vela/plugin';
 import type { IndicatorModel } from '@luxalgo/vela/plugin';
 import type { OHLCV } from '@luxalgo/vela/plugin';
+import type { PineProgress } from '../src/pinets/progress';
 
 const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
 
@@ -59,6 +60,19 @@ function makeReq(extra: Partial<ExecutionRequest> = {}): ExecutionRequest {
 }
 
 describe('PineWorkerEngine (proxy)', () => {
+    it('forwards worker progress only while the session is active', () => {
+        const fake = new FakeWorker();
+        const engine = new PineWorkerEngine({ createWorker: () => fake });
+        const events: PineProgress[] = [];
+        const session = engine.execute(makeReq(), { onModel: () => {}, onProgress: (progress) => events.push(progress) });
+        const sessionId = fake.last('execute')!.sessionId;
+        fake.reply({ kind: 'progress', sessionId, progress: { runId: 1, phase: 'running' } });
+        fake.reply({ kind: 'progress', sessionId, progress: { runId: 1, phase: 'complete' } });
+        session.stop();
+        fake.reply({ kind: 'progress', sessionId, progress: { runId: 2, phase: 'running' } });
+        expect(events).toEqual([{ runId: 1, phase: 'running' }, { runId: 1, phase: 'complete' }]);
+    });
+
     it('prepare round-trips to the worker', async () => {
         const fake = new FakeWorker();
         const engine = new PineWorkerEngine({ createWorker: () => fake });

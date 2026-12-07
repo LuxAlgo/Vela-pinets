@@ -1,4 +1,5 @@
 import { PineTS, Indicator, MapImportResolver, resolveImports } from 'pinets';
+import type { Context } from 'pinets';
 import type {
     PreparedScript,
     ExecutionMarket,
@@ -247,6 +248,7 @@ export async function runPineStatic(opts: {
     fetchSeries: FetchSeries | undefined;
     /** Host order-flow source behind `request.footprint()`; absent ≡ the call answers `na`. */
     footprints?: FootprintSource;
+    onProgress?(completed: number, total: number): void;
 }): Promise<PineRunResult> {
     const { ind, bars, market, visibleRange, prepared, instanceId, inputs, props, fetchSeries, footprints } = opts;
     ensurePineTablePatch();
@@ -271,7 +273,20 @@ export async function runPineStatic(opts: {
     // Feed the chart viewport so `chart.left/right_visible_bar_time` resolve to the
     // visible window; a no-op for scripts that don't reference those built-ins.
     if (visibleRange) pine.setVisibleRange(visibleRange.left, visibleRange.right);
-    const ctx = (await pine.run(ind)) as PineCtx;
+    let ctx: PineCtx;
+    if (bars.length === 0) {
+        ctx = await pine.run(ind);
+    } else {
+        let last: PineCtx | undefined;
+        for await (const page of pine.run(ind, undefined, progressPageSize(bars.length))) {
+            last = page.fullContext;
+            opts.onProgress?.(page.idx + 1, klines.length);
+            if (page.idx + 1 >= klines.length) break;
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        }
+        if (!last) throw new Error('PineTS did not return a run context');
+        ctx = last;
+    }
     const reactsToViewport = typeof pine.usesVisibleRange === 'function' ? pine.usesVisibleRange() : false;
 
     return {
@@ -545,6 +560,66 @@ export interface LiveStreamHandle {
     lastCtx(): unknown;
 }
 
+function progressPageSize(total: number): number {
+    if (total <= 2) return Math.max(1, total);
+    let size = Math.max(2, Math.ceil(total / 100));
+    while (total % size === 1) size += 1;
+    return size;
+}
+
+// Observe the public prepared function rather than paging the live stream: PineTS
+// needs the full-size page to retain its rollback snapshot during multi-bar updates.
+class ProgressIndicator extends Indicator {
+    private finished = false;
+    private lastCompleted = -1;
+    private originalPrepared: ReturnType<Indicator['prepare']> | undefined;
+    private wrappedPrepared: ReturnType<Indicator['prepare']> | undefined;
+
+    constructor(private readonly original: Indicator, private readonly report: (completed: number, total: number) => void) {
+        super(original.source, original.inputs);
+    }
+
+    override resolveImports(resolver: Parameters<Indicator['resolveImports']>[0]): Promise<void> {
+        return this.original.resolveImports(resolver);
+    }
+
+    override getRuntimePropOverrides(): Record<string, unknown> {
+        return this.original.getRuntimePropOverrides();
+    }
+
+    override prepare(opts?: Parameters<Indicator['prepare']>[0]): ReturnType<Indicator['prepare']> {
+        const prepared = this.original.prepare(opts);
+        if (prepared === this.originalPrepared && this.wrappedPrepared) return this.wrappedPrepared;
+        const fn = prepared.fn;
+        const wrapped = async (ctx: Context): Promise<unknown> => {
+            // At the start of this bar, every preceding bar has fully completed.
+            const completed = ctx.idx;
+            const total = ctx.length;
+            const step = Math.max(1, Math.ceil(total / 100));
+            if (!this.finished && !ctx.isSecondaryContext && total > 0 && completed >= 0 && completed < total &&
+                (this.lastCompleted < 0 || completed - this.lastCompleted >= step)) {
+                this.lastCompleted = completed;
+                this.report(completed, total);
+                await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            }
+            const result: unknown = Reflect.apply(fn, undefined, [ctx]);
+            return result;
+        };
+        Object.assign(wrapped, fn);
+        this.originalPrepared = prepared;
+        this.wrappedPrepared = {
+            ...prepared,
+            fn: wrapped,
+            get inputs() { return prepared.inputs; },
+        };
+        return this.wrappedPrepared;
+    }
+
+    finish(): void {
+        this.finished = true;
+    }
+}
+
 /**
  * Open ONE persistent streaming PineTS session over the caller's bars: PineTS polls the
  * {@link makeLiveProvider} adapter (its dedupe makes quiet polls free) and re-executes only
@@ -566,6 +641,7 @@ export function openLiveStream(opts: {
     footprints?: FootprintSource;
     visibleRange?: VisibleBarRange;
     onModel(model: IndicatorModel): void;
+    onProgress?(completed: number, total: number): void;
     onAlert?(alert: EngineAlert): void;
     onWarning?(warning: EngineWarning): void;
     onError?(error: Error): void;
@@ -574,15 +650,14 @@ export function openLiveStream(opts: {
     ensurePineTablePatch();
     ensurePineMarkerPatch();    
     const ind = indicatorFor(opts.cache, opts.token.source, opts.inputs, opts.props ?? {});
+    const tracked = new ProgressIndicator(ind, (completed, total) => opts.onProgress?.(completed, total));
     const anchorTime = bars[0]?.time;
-    // pageSize = full length: the initial drain must emit ONE complete model (a smaller
-    // page would mount a partial one); ≥1 so an empty array can't zero the page size.
     const initialLen = Math.max(1, bars.length);
     const provider = makeLiveProvider(opts.bars, opts.market, opts.fetchSeries, opts.footprints);
     const pine = new PineTS(provider as never, chartTickerOf(opts.market()), opts.market().timeframe, initialLen);
     if (opts.token.libraries) pine.setImportResolver(linkerFor(opts.token.libraries));
     if (opts.visibleRange) pine.setVisibleRange(opts.visibleRange.left, opts.visibleRange.right);
-    const evt = pine.stream(ind, { live: true, interval: 1000, pageSize: initialLen }) as {
+    const evt = pine.stream(tracked, { live: true, interval: 1000, pageSize: initialLen }) as {
         on(e: string, cb: (arg: unknown) => void): void;
         stop(): void;
     };
@@ -590,10 +665,8 @@ export function openLiveStream(opts: {
     let lastCtx: unknown = null;
     evt.on('data', (ctx) => {
         if (stopped) return;
+        tracked.finish();
         lastCtx = ctx;
-        // A tick that never executed the script body (a stream opened over zero bars)
-        // carries no declaration — emit nothing rather than a fabricated default model
-        // (same rule as runPineStatic's null model).
         if (!declarationExecuted(ctx)) return;
         try {
             opts.onModel(pineCtxToModel(ctx, opts.token.instanceId, opts.prepared, opts.inputs, opts.props ?? {}, anchorTime));
@@ -607,6 +680,7 @@ export function openLiveStream(opts: {
     return {
         stop: () => {
             stopped = true;
+            tracked.finish();
             evt.stop();
         },
         setVisibleRange: (left, right) => {

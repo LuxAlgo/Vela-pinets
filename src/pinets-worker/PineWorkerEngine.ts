@@ -3,7 +3,6 @@ import type {
     EngineCapabilities,
     PreparedScript,
     ExecutionRequest,
-    ExecutionHandlers,
     ExecutionSession,
     EngineContextSnapshot,
 } from '@luxalgo/vela/plugin';
@@ -15,6 +14,8 @@ import type { PineLibraryImport, PineLibraryResolver, PropsFilter } from '../pin
 import { watchFootprints, type FootprintRange, type FootprintSource, type FootprintWatch } from '../pinets/footprints';
 import { isSeriesRefusal, refusalError, refusalFields } from '../pinets/refusals';
 import workerCode from 'inline-worker:./worker.ts';
+import type { PineExecutionHandlers, PineProgressListener } from '../pinets/progress';
+import type { PineToken } from '../pinets/runtime';
 
 export interface PineWorkerOptions {
     /**
@@ -57,6 +58,8 @@ export interface PineWorkerOptions {
      * prepare, naming the import. Absent ≡ a script with an `import` fails to run.
      */
     importResolver?: PineLibraryResolver;
+    /** Observe full-run progress even when the host does not expose progress events. */
+    onProgress?: PineProgressListener;
 }
 
 /**
@@ -72,7 +75,7 @@ function spawnWorker(workerUrl?: string): WorkerLike {
 }
 
 interface SessionEntry {
-    handlers: ExecutionHandlers;
+    handlers: PineExecutionHandlers;
     req: ExecutionRequest;
     /** Session kind — LIVE sessions hold a persistent in-worker stream and bypass the run bookkeeping. */
     mode: 'static' | 'live';
@@ -110,6 +113,7 @@ export class PineWorkerEngine implements ScriptingEngine {
     private readonly propsVisibility: PropsFilter | undefined;
     private readonly footprints: FootprintSource | undefined;
     private readonly importResolver: PineLibraryResolver | undefined;
+    private readonly onProgress: PineProgressListener | undefined;
     private readonly prepares = new Map<number, { resolve: (p: PreparedScript) => void; reject: (e: Error) => void }>();
     private readonly sessions = new Map<number, SessionEntry>();
     private reqId = 0;
@@ -122,6 +126,7 @@ export class PineWorkerEngine implements ScriptingEngine {
         this.propsVisibility = opts.props;
         this.footprints = opts.footprints;
         this.importResolver = opts.importResolver;
+        this.onProgress = opts.onProgress;
     }
 
     prepare(source: string, instanceId: string): Promise<PreparedScript> {
@@ -140,7 +145,7 @@ export class PineWorkerEngine implements ScriptingEngine {
         });
     }
 
-    execute(req: ExecutionRequest, handlers: ExecutionHandlers): ExecutionSession {
+    execute(req: ExecutionRequest, handlers: PineExecutionHandlers): ExecutionSession {
         const sessionId = ++this.sessionId;
         const mode: 'static' | 'live' = req.mode === 'live' ? 'live' : 'static';
         const bars = this.barsOf(req);
@@ -279,6 +284,13 @@ export class PineWorkerEngine implements ScriptingEngine {
                 this.prepares.delete(msg.reqId);
                 if (msg.error) p.reject(new Error(msg.error));
                 else if (msg.prepared) p.resolve(msg.prepared);
+                return;
+            }
+            case 'progress': {
+                const session = this.sessions.get(msg.sessionId);
+                if (!session) return;
+                session.handlers.onProgress?.(msg.progress);
+                this.onProgress?.((session.req.prepared.token as PineToken).instanceId, msg.progress);
                 return;
             }
             case 'model':

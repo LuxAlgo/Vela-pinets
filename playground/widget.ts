@@ -101,6 +101,7 @@ let codeDialog: Dialog | null = null;
 let codeArea: HTMLTextAreaElement | null = null;
 let codeStatus: HTMLElement | null = null;
 let codeRun: HTMLButtonElement | null = null;
+let codeRunId = 0;
 
 registerWidgetAction({
     id: 'pinets.code',
@@ -128,6 +129,7 @@ plot(ta.rsi(close, 14), color=color.purple)`;
             codeRun.style.cssText =
                 'all:unset;margin-top:8px;padding:6px 18px;border-radius:var(--vela-radius-sm);background:var(--vela-accent);color:#0b0e14;font-weight:600;cursor:pointer;';
             codeStatus = document.createElement('div');
+            codeStatus.setAttribute('role', 'status');
             codeStatus.style.cssText = 'margin-top:8px;min-height:1.3em;font-size:var(--vela-font-size-md);white-space:pre-wrap;';
             codeDialog = new Dialog({
                 title: 'Run a Pine indicator',
@@ -146,15 +148,64 @@ plot(ta.rsi(close, 14), color=color.purple)`;
 
 async function runCode(ctx: WidgetContext): Promise<void> {
     if (!codeArea || !codeStatus) return;
+    const runId = ++codeRunId;
+    const started = Date.now();
+    let phase = 'Running…';
+    const renderStatus = (): void => {
+        if (runId === codeRunId && codeStatus) {
+            codeStatus.textContent = `${phase} (${Math.floor((Date.now() - started) / 1000)}s elapsed)`;
+        }
+    };
     codeStatus.style.color = 'var(--vela-fg-muted)';
-    codeStatus.textContent = 'Running…';
-    const r = await ctx.chart.runIndicator(codeArea.value);
+    renderStatus();
+    // Older Vela releases accept fewer arguments and keep showing the initial status.
+    const runIndicator: (
+        source: string,
+        options: Parameters<typeof ctx.chart.runIndicator>[1],
+        onProgress: (progress: Parameters<typeof progressText>[0]) => void,
+    ) => ReturnType<typeof ctx.chart.runIndicator> = ctx.chart.runIndicator.bind(ctx.chart);
+    const timer = setInterval(renderStatus, 1000);
+    let r: Awaited<ReturnType<typeof ctx.chart.runIndicator>>;
+    try {
+        r = await runIndicator(codeArea.value, undefined, (progress) => {
+            phase = progressText(progress);
+            renderStatus();
+        });
+    } finally {
+        clearInterval(timer);
+    }
+    if (runId !== codeRunId || !codeStatus) return;
     if (r.ok) {
         codeStatus.style.color = 'var(--vela-accent)';
         codeStatus.textContent = `✓ ${r.handle!.title || 'Indicator'} added to the chart`;
     } else {
         codeStatus.style.color = 'var(--vela-danger)';
         codeStatus.textContent = `✗ ${r.error!.message}`;
+    }
+}
+
+function progressText(progress: {
+    phase: string;
+    completed?: number;
+    total?: number;
+    estimatedRemainingMs?: number;
+}): string {
+    switch (progress.phase) {
+        case 'waiting-chart': return 'Waiting for chart data…';
+        case 'preparing': return 'Preparing script…';
+        case 'waiting-history': return 'Waiting for chart history…';
+        case 'complete': return 'Finishing…';
+        case 'running': {
+            const { completed, total, estimatedRemainingMs } = progress;
+            if (completed === undefined || total === undefined || !Number.isFinite(completed) ||
+                !Number.isFinite(total) || total <= 0 || completed < 0 || completed > total) return 'Running script…';
+            const percentage = Math.floor(completed / total * 100);
+            const remaining = estimatedRemainingMs !== undefined && Number.isFinite(estimatedRemainingMs) && estimatedRemainingMs >= 0
+                ? `, about ${Math.ceil(estimatedRemainingMs / 1000)}s left in this run`
+                : '';
+            return `Running script… ${percentage}%${remaining}`;
+        }
+        default: return 'Running…';
     }
 }
 

@@ -6,6 +6,7 @@ import type { PreparedScript, ExecutionMarket, VisibleBarRange, EngineAlert, Eng
 import type { PineLibraryImport, PropsFilter } from '../pinets/runtime';
 import type { FootprintBar, FootprintRange } from '../pinets/footprints';
 import type { SeriesRefusal } from '../pinets/refusals';
+import type { PineProgress } from '../pinets/progress';
 
 /**
  * The message protocol between `PineWorkerEngine` (main thread) and `worker.ts`
@@ -70,6 +71,7 @@ export type MainToWorker =
 
 export type WorkerToMain =
     | { kind: 'prepared'; reqId: number; prepared?: PreparedScript; error?: string }
+    | { kind: 'progress'; sessionId: number; progress: PineProgress }
     | { kind: 'model'; sessionId: number; model: IndicatorModel }
     | { kind: 'alert'; sessionId: number; alert: EngineAlert }
     | { kind: 'warning'; sessionId: number; warning: EngineWarning }

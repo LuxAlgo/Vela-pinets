@@ -3,6 +3,7 @@ import { PineEngine } from '../src/pinets/PineEngine';
 import type { ExecutionRequest, ExecutionHandlers } from '@luxalgo/vela/plugin';
 import type { IndicatorModel } from '@luxalgo/vela/plugin';
 import type { OHLCV } from '@luxalgo/vela/plugin';
+import type { PineProgress } from '../src/pinets/progress';
 
 /**
  * Policy-A gating of the IN-PROCESS engine (the worker engine shares the same
@@ -44,6 +45,27 @@ function makeReq(p: ExecutionRequest['prepared'], bars: OHLCV[], extra: Partial<
 }
 
 describe('PineEngine policy-A gating (static)', () => {
+    it('reports each real run, not the held backfill, and stops reporting after stop', async () => {
+        const engine = new PineEngine();
+        const p = await prepared(engine);
+        const events: PineProgress[] = [];
+        const session = engine.execute(makeReq(p, makeBars(10), { historyState: 'backfill' }), {
+            onModel: () => {},
+            onProgress: (progress) => events.push(progress),
+        });
+        session.notifyBars('backfill');
+        expect(events).toEqual([]);
+        session.notifyBars('complete');
+        await waitFor(() => events.some((event) => event.runId === 1 && event.phase === 'complete'));
+        expect(events[0]).toEqual({ runId: 1, phase: 'running', completed: 0, total: 10 });
+        session.notifyBars();
+        await waitFor(() => events.some((event) => event.runId === 2 && event.phase === 'complete'));
+        const count = events.length;
+        session.stop();
+        session.notifyBars();
+        expect(events).toHaveLength(count);
+    });
+
     it('runs immediately when no historyState is given (regression: today’s behavior)', async () => {
         const engine = new PineEngine();
         const p = await prepared(engine);

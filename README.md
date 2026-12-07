@@ -114,6 +114,27 @@ including its **return value**, via `handle.context()` (read-only snapshots,
 worker-safe). See Vela's [scripting engines](https://docs.luxalgo.com/vela/user/scripting-engines)
 guide.
 
+When the Vela host supports execution progress, both Pine engines report the
+number of historical bars processed during a run. Vela can show this as
+a percentage beside the indicator name. The percentage measures bars, not elapsed
+or remaining time; preparation, history loading, and secondary data requests
+may take additional time.
+
+To observe full runs even with older Vela versions, use the `onProgress` engine
+option (also available on `PineEngine`):
+
+```ts
+chart.registerEngine('pine', new PineWorkerEngine({
+    onProgress: (instanceId, progress) => {
+        console.log(instanceId, progress.runId, progress.phase, progress.completed, progress.total);
+    },
+}));
+```
+
+Run IDs are scoped to one execution session. An error is reported through Vela's
+normal indicator error handling, not as a completed run. The Code playground
+shows elapsed time while waiting; elapsed time is not an ETA.
+
 ### Browser bundle
 
 The package also ships self-contained browser builds for script-tag usage:

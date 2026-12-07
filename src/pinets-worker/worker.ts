@@ -16,6 +16,7 @@ import type { InputValue } from '@luxalgo/vela/plugin';
 import type { PreparedScript, ExecutionMarket, VisibleBarRange, FetchSeries } from '@luxalgo/vela/plugin';
 import type { FootprintBar, FootprintSource } from '../pinets/footprints';
 import type { MainToWorker, WorkerToMain } from './protocol';
+import { progressReporter } from '../pinets/progress';
 
 /**
  * The worker entry: runs the shared PineTS `runtime` off the main thread. Built as
@@ -66,6 +67,7 @@ interface Session {
     footprints: FootprintSource | undefined;
     /** The proxied gateway, per session: a series the source refused is never asked for again. */
     fetchSeries: FetchSeries;
+    progress: ReturnType<typeof progressReporter>;
 }
 
 /** A session's `error` message — a source's refusal keeps its fields, so the main thread rebuilds the same error. */
@@ -149,6 +151,7 @@ function startStream(s: Session): void {
     s.stream?.stop();
     s.stream = null;
     if (s.stopped || s.bars.length === 0) return;
+    const runId = s.progress.start();
     s.stream = openLiveStream({
         token: s.prepared.token as PineToken,
         cache: s.cache,
@@ -160,7 +163,9 @@ function startStream(s: Session): void {
         fetchSeries: s.fetchSeries,
         footprints: s.footprints,
         visibleRange: s.visibleRange,
+        onProgress: (completed, total) => s.progress.update(runId, completed, total),
         onModel: (model) => {
+            s.progress.finish(runId);
             if (!s.stopped) post({ kind: 'model', sessionId: s.id, model });
         },
         onAlert: (alert) => post({ kind: 'alert', sessionId: s.id, alert }),
@@ -171,6 +176,7 @@ function startStream(s: Session): void {
 
 async function runSession(s: Session): Promise<void> {
     if (s.stopped) return;
+    const runId = s.progress.start(s.bars.length);
     try {
         const token = s.prepared.token as PineToken;
         const outcome = await runPineStatic({
@@ -184,8 +190,10 @@ async function runSession(s: Session): Promise<void> {
             props: s.props,
             fetchSeries: s.fetchSeries,
             footprints: s.footprints,
+            onProgress: (completed, total) => s.progress.update(runId, completed, total),
         });
         if (s.stopped) return;
+        s.progress.finish(runId);
         post({ kind: 'reactsToViewport', sessionId: s.id, value: outcome.reactsToViewport });
         for (const a of outcome.alerts) post({ kind: 'alert', sessionId: s.id, alert: a });
         for (const w of outcome.warnings) post({ kind: 'warning', sessionId: s.id, warning: w });
@@ -226,6 +234,7 @@ ctx.addEventListener('message', (event) => {
                 lastCtx: null,
                 footprints: msg.footprints ? fetchFootprintsFor(msg.sessionId) : undefined,
                 fetchSeries: rememberRefusals(fetchSeries),
+                progress: progressReporter((progress) => post({ kind: 'progress', sessionId: msg.sessionId, progress })),
             };
             sessions.set(s.id, s);
             if (s.mode === 'live') {
@@ -295,6 +304,7 @@ ctx.addEventListener('message', (event) => {
             const s = sessions.get(msg.sessionId);
             if (s) {
                 s.stopped = true;
+                s.progress.stop();
                 s.stream?.stop(); // null-safe: a deferred live session never started
             }
             sessions.delete(msg.sessionId);

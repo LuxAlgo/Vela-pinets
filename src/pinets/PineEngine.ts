@@ -4,7 +4,6 @@ import type {
     EngineCapabilities,
     PreparedScript,
     ExecutionRequest,
-    ExecutionHandlers,
     ExecutionSession,
 } from '@luxalgo/vela/plugin';
 import type { OHLCV } from '@luxalgo/vela/plugin';
@@ -22,6 +21,7 @@ import {
 } from './runtime';
 import { watchFootprints, type FootprintSource } from './footprints';
 import { rememberRefusals } from './refusals';
+import { progressReporter, type PineExecutionHandlers, type PineProgressListener } from './progress';
 
 /** The prepared token plus the in-process Indicator cache (reused across re-runs/ticks). */
 type PineSession = PineToken & IndicatorCache;
@@ -59,6 +59,8 @@ export interface PineEngineOptions {
      * with an `import` fails to run.
      */
     importResolver?: PineLibraryResolver;
+    /** Observe full-run progress even when the host does not expose progress events. */
+    onProgress?: PineProgressListener;
 }
 
 /**
@@ -75,25 +77,31 @@ export class PineEngine implements ScriptingEngine {
     private readonly propsVisibility: PropsFilter;
     private readonly footprints: FootprintSource | undefined;
     private readonly importResolver: PineLibraryResolver | undefined;
+    private readonly onProgress: PineProgressListener | undefined;
 
     constructor(opts: PineEngineOptions = {}) {
         this.defaultProps = opts.defaultProps;
         this.propsVisibility = opts.props ?? 'all';
         this.footprints = opts.footprints;
         this.importResolver = opts.importResolver;
+        this.onProgress = opts.onProgress;
     }
 
     prepare(source: string, instanceId: string): Promise<PreparedScript> {
         return preparePineWithLibraries(source, instanceId, this.defaultProps, this.propsVisibility, this.importResolver);
     }
 
-    execute(req: ExecutionRequest, handlers: ExecutionHandlers): ExecutionSession {
+    execute(req: ExecutionRequest, handlers: PineExecutionHandlers): ExecutionSession {
         const token = req.prepared.token as PineSession;
         const getBars = req.getBars ?? ((): OHLCV[] => req.bars);
         let inputs: Record<string, InputValue> = { ...(req.inputs ?? {}) };
         let props: Record<string, InputValue> = { ...(req.props ?? {}) };
         let visibleRange = req.visibleRange;
         let stopped = false;
+        const progress = progressReporter((event) => {
+            handlers.onProgress?.(event);
+            this.onProgress?.(token.instanceId, event);
+        });
         // One gateway per session: a series the source refused is never asked for again.
         const fetchSeries = rememberRefusals(req.fetchSeries);
         // A run reads its footprint history once: when the source gains more of it, the
@@ -111,6 +119,7 @@ export class PineEngine implements ScriptingEngine {
                 started = true;
                 stream?.stop();
                 watch?.runStarted(true);
+                const runId = getBars().length > 0 ? progress.start() : undefined;
                 stream = openLiveStream({
                     token,
                     cache: token,
@@ -122,7 +131,11 @@ export class PineEngine implements ScriptingEngine {
                     fetchSeries,
                     footprints,
                     visibleRange,
+                    onProgress: (completed, total) => {
+                        if (runId !== undefined) progress.update(runId, completed, total);
+                    },
                     onModel: (m) => {
+                        if (runId !== undefined) progress.finish(runId);
                         if (!stopped) handlers.onModel(m);
                         watch?.runEnded(); // the stream's first run is in; later models find no run to end
                     },
@@ -150,6 +163,7 @@ export class PineEngine implements ScriptingEngine {
                 },
                 stop: () => {
                     stopped = true;
+                    progress.stop();
                     watch?.stop();
                     stream?.stop();
                 },
@@ -186,10 +200,12 @@ export class PineEngine implements ScriptingEngine {
             if (stopped) return;
             running = true;
             watch?.runStarted();
+            const bars = getBars();
+            const runId = progress.start(bars.length);
             try {
                 const outcome = await runPineStatic({
                     ind: indicatorFor(token, token.source, inputs, props),
-                    bars: getBars(),
+                    bars,
                     market: req.market,
                     visibleRange,
                     prepared: req.prepared,
@@ -198,8 +214,10 @@ export class PineEngine implements ScriptingEngine {
                     props,
                     fetchSeries,
                     footprints,
+                    onProgress: (completed, total) => progress.update(runId, completed, total),
                 });
                 if (stopped) return;
+                progress.finish(runId);
                 lastCtx = outcome.ctx;
                 running = false;
                 req.prepared.reactsToViewport = outcome.reactsToViewport; // refine in place
@@ -225,6 +243,7 @@ export class PineEngine implements ScriptingEngine {
                 Promise.resolve(lastCtx === null ? null : snapshotFromCtx(lastCtx, running ? 'computing' : 'idle', select)),
             stop: () => {
                 stopped = true;
+                progress.stop();
                 watch?.stop();
             },
             update: (next, nextProps) => {

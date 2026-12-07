@@ -5,6 +5,7 @@
 // `engines: { pine: () => new PineWorkerEngine() }`.
 export { PineEngine } from './pinets/PineEngine';
 export type { PineEngineOptions } from './pinets/PineEngine';
+export type { PineProgress, PineProgressListener } from './pinets/progress';
 export type { PropsVisibility, PropsFilter } from './pinets/runtime';
 // The `importResolver` option of both engines: where `import user/library/version` sources come from.
 export type { PineLibraryResolver, PineLibraryImport } from './pinets/runtime';

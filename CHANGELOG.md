@@ -2,6 +2,15 @@
 
 All notable changes to Vela-pinets, newest first.
 
+## Unreleased
+
+### Added
+
+- Both Pine engines report processed historical bars during static and live runs to
+  hosts that support execution progress. The percentage measures bars, not remaining time.
+- Both engines also expose an `onProgress` option for hosts using older Vela versions;
+  the playground's Code dialog shows elapsed time while a script is running.
+
 ## [v0.3.6]
 
 ### Changed
