@@ -219,14 +219,52 @@ function prepareScanned(
 }
 
 /**
+ * Normalize saved TradingView namespace-prefixed option strings (e.g.
+ * `"line.style_dashed"` → `"style_dashed"`, `"size.small"` → `"small"`)
+ * against the prepared input schema's `options` list so imported/persisted
+ * workspace inputs don't fail PineTS's strict option whitelist.
+ */
+export function normalizeInputOverrides(inputs: Record<string, InputValue>, schemas?: readonly InputSchema[]): Record<string, InputValue> {
+    if (!schemas || schemas.length === 0) return inputs;
+    let byKey: Map<string, readonly string[]> | null = null;
+    let out: Record<string, InputValue> | null = null;
+    for (const [k, val] of Object.entries(inputs)) {
+        if (typeof val !== 'string') continue;
+        const dot = val.lastIndexOf('.');
+        if (dot <= 0 || dot >= val.length - 1) continue;
+        if (!byKey) {
+            byKey = new Map();
+            for (const s of schemas) {
+                if (s.options && s.options.length > 0) byKey.set(s.key, s.options);
+            }
+        }
+        const opts = byKey.get(k);
+        if (!opts || opts.includes(val)) continue;
+        const bare = val.slice(dot + 1);
+        if (opts.includes(bare)) {
+            if (!out) out = { ...inputs };
+            out[k] = bare;
+        }
+    }
+    return out ?? inputs;
+}
+
+/**
  * A fresh Indicator per (input, prop)-set: PineTS bakes input overrides at construction
  * and prop overrides via `.prop` writes, so reuse the last instance when both bags are
  * unchanged (live ticks / re-runs) to avoid re-transpiling on every poke.
  */
-export function indicatorFor(cache: IndicatorCache, source: string, inputs: Record<string, InputValue>, props: Record<string, InputValue> = {}): InstanceType<typeof Indicator> {
-    const key = JSON.stringify([inputs, props]);
+export function indicatorFor(
+    cache: IndicatorCache,
+    source: string,
+    inputs: Record<string, InputValue>,
+    props: Record<string, InputValue> = {},
+    inputSchemas?: readonly InputSchema[],
+): InstanceType<typeof Indicator> {
+    const effectiveInputs = normalizeInputOverrides(inputs, inputSchemas);
+    const key = JSON.stringify([effectiveInputs, props]);
     if (cache.lastKey !== key || !cache.lastInd) {
-        const ind = new Indicator(source, inputs);
+        const ind = new Indicator(source, effectiveInputs);
         applyProps(ind, props);
         cache.lastInd = ind;
         cache.lastKey = key;
@@ -305,7 +343,7 @@ export function pineCtxToModel(ctx: unknown, instanceId: string, prepared: Prepa
         model.paneHint = overlay ? 'price' : 'new';
     }
     model.inputs = prepared.inputs;
-    model.inputValues = { ...defaultsOf(prepared.inputs), ...inputs };
+    model.inputValues = { ...defaultsOf(prepared.inputs), ...normalizeInputOverrides(inputs, prepared.inputs) };
     if (prepared.props) {
         model.props = prepared.props;
         model.propValues = { ...defaultsOf(prepared.props), ...props };
@@ -573,7 +611,7 @@ export function openLiveStream(opts: {
     const bars = opts.bars();
     ensurePineTablePatch();
     ensurePineMarkerPatch();    
-    const ind = indicatorFor(opts.cache, opts.token.source, opts.inputs, opts.props ?? {});
+    const ind = indicatorFor(opts.cache, opts.token.source, opts.inputs, opts.props ?? {}, opts.prepared.inputs);
     const anchorTime = bars[0]?.time;
     // pageSize = full length: the initial drain must emit ONE complete model (a smaller
     // page would mount a partial one); ≥1 so an empty array can't zero the page size.
