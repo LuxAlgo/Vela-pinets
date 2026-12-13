@@ -57,6 +57,27 @@ export interface PineWorkerOptions {
      * prepare, naming the import. Absent ≡ a script with an `import` fails to run.
      */
     importResolver?: PineLibraryResolver;
+    /**
+     * Maximum number of execution Web Workers in the pool (default: 2–4 based on
+     * hardwareConcurrency). `prepare()` always runs on its own dedicated worker so
+     * adding a new indicator never queues behind a heavy executing script.
+     */
+    poolSize?: number;
+    /**
+     * Two-stage progressive tail size for large histories (`bars.length > tail * 2`).
+     * Defaults to `1500` bars so heavy 10k–20k bar charts paint a tail-anchored preview
+     * in <500ms while full history finishes in the background. Set to `0` to disable.
+     */
+    progressiveTailBars?: number;
+}
+
+const DEFAULT_PROGRESSIVE_TAIL_BARS = 1500;
+
+function defaultPoolSize(): number {
+    const cores = typeof globalThis !== 'undefined' && typeof (globalThis as { navigator?: { hardwareConcurrency?: number } }).navigator?.hardwareConcurrency === 'number'
+        ? (globalThis as { navigator: { hardwareConcurrency: number } }).navigator.hardwareConcurrency
+        : 4;
+    return Math.min(4, Math.max(2, Math.floor(cores / 2)));
 }
 
 /**
@@ -71,15 +92,26 @@ function spawnWorker(workerUrl?: string): WorkerLike {
     return worker;
 }
 
+interface ExecWorkerSlot {
+    worker: WorkerLike;
+    sessions: Set<number>;
+}
+
 interface SessionEntry {
+    worker: WorkerLike;
+    slot: ExecWorkerSlot;
     handlers: ExecutionHandlers;
     req: ExecutionRequest;
     /** Session kind — LIVE sessions hold a persistent in-worker stream and bypass the run bookkeeping. */
     mode: 'static' | 'live';
+    /** True while history backfill was still running at execute time (awaiting 'complete'). */
+    deferred: boolean;
     /** Worker runs in flight for this session (STATIC only: execute/update/setVisibleRange/notifyBars each trigger one). */
     pendingRuns: number;
     /** Bars changed while a run was in flight — re-run once (with a fresh snapshot) when it lands. STATIC only. */
     dirtyBars: boolean;
+    /** LIVE only: oldest bar time already shipped — avoids redundant full restarts when 'complete' prepended nothing. */
+    firstSentTime: number;
     /** LIVE only: newest bar time already shipped — a tick sends just the bars at/after it. */
     lastSentTime: number;
     /** The session's link to the engine's footprint source: a change there re-runs the session. */
@@ -88,24 +120,26 @@ interface SessionEntry {
 
 /**
  * A worker-backed PineTS engine: identical Pine semantics to `PineEngine`, but the
- * transpile + execution run on a Web Worker, keeping the main thread responsive.
+ * transpile + execution run on Web Workers, keeping the main thread responsive.
  * Implements the same `ScriptingEngine` port, so the orchestrator never learns a
  * worker exists. Secondary fetches (request.security) round-trip back to the main
  * thread, where the cache + network live.
  *
- * Live charts stream: the worker holds ONE persistent PineTS streaming context per
- * live session, so a tick ships only the forming bar (a tiny `bars` delta) and the
- * script re-executes incrementally — never a full snapshot + full re-run per tick.
- * Static sessions (non-live charts, viewport-dependent scripts) run per poke with
- * the pending-run coalescing below; live messages NEVER enter that bookkeeping —
- * a live session acks nothing, so counting it would jam the coalescing forever.
+ * Uses a dedicated `prepare` worker (so adding a new indicator creates its pane
+ * immediately instead of queuing behind heavy executing scripts) plus a small
+ * least-loaded execution worker pool (so one heavy indicator never freezes sibling
+ * indicators on the same chart).
  */
 export class PineWorkerEngine implements ScriptingEngine {
     readonly language = 'pine';
     readonly capabilities: EngineCapabilities = { streaming: true, visibleRange: true, inputs: true, props: true };
 
-    private worker: WorkerLike | null = null;
+    private prepWorker: WorkerLike | null = null;
+    private readonly execWorkers: ExecWorkerSlot[] = [];
+    private readonly attachedWorkers = new WeakSet<WorkerLike>();
     private readonly spawn: () => WorkerLike;
+    private readonly poolSize: number;
+    private readonly progressiveTailBars: number;
     private readonly defaultProps: Record<string, InputValue> | undefined;
     private readonly propsVisibility: PropsFilter | undefined;
     private readonly footprints: FootprintSource | undefined;
@@ -118,6 +152,8 @@ export class PineWorkerEngine implements ScriptingEngine {
 
     constructor(opts: PineWorkerOptions = {}) {
         this.spawn = opts.createWorker ?? ((): WorkerLike => spawnWorker(opts.workerUrl));
+        this.poolSize = Math.max(1, Math.floor(opts.poolSize ?? defaultPoolSize()));
+        this.progressiveTailBars = opts.progressiveTailBars === undefined ? DEFAULT_PROGRESSIVE_TAIL_BARS : Math.max(0, Math.floor(opts.progressiveTailBars));
         this.defaultProps = opts.defaultProps;
         this.propsVisibility = opts.props;
         this.footprints = opts.footprints;
@@ -128,7 +164,7 @@ export class PineWorkerEngine implements ScriptingEngine {
         const reqId = ++this.reqId;
         return new Promise<PreparedScript>((resolve, reject) => {
             this.prepares.set(reqId, { resolve, reject });
-            this.post({
+            this.postTo(this.prepareWorker(), {
                 kind: 'prepare',
                 reqId,
                 source,
@@ -144,10 +180,22 @@ export class PineWorkerEngine implements ScriptingEngine {
         const sessionId = ++this.sessionId;
         const mode: 'static' | 'live' = req.mode === 'live' ? 'live' : 'static';
         const bars = this.barsOf(req);
-        const entry: SessionEntry = { handlers, req, mode, pendingRuns: 0, dirtyBars: false, lastSentTime: bars[bars.length - 1]?.time ?? 0 };
+        const slot = this.acquireExecSlot(sessionId);
+        const entry: SessionEntry = {
+            worker: slot.worker,
+            slot,
+            handlers,
+            req,
+            mode,
+            deferred: req.historyState === 'backfill',
+            pendingRuns: 0,
+            dirtyBars: false,
+            firstSentTime: bars[0]?.time ?? 0,
+            lastSentTime: bars[bars.length - 1]?.time ?? 0,
+        };
         // More footprint history re-runs the session the way a completed backfill does: a
         // fresh full snapshot, coalesced behind a static run in flight, a restarted stream.
-        if (this.footprints) entry.footprints = watchFootprints(this.footprints, () => this.notifyBars(sessionId, 'complete'));
+        if (this.footprints) entry.footprints = watchFootprints(this.footprints, () => this.notifyBars(sessionId, 'complete', true));
         if (mode === 'live') entry.footprints?.runStarted(true);
         this.sessions.set(sessionId, entry);
         const msg: MainToWorker = {
@@ -162,31 +210,33 @@ export class PineWorkerEngine implements ScriptingEngine {
             mode,
             historyState: req.historyState,
             ...(this.footprints ? { footprints: true as const } : {}),
+            ...(this.progressiveTailBars > 0 ? { progressiveTailBars: this.progressiveTailBars } : {}),
         };
         // Live messages never enter the pending-run bookkeeping — the stream acks nothing.
-        if (mode === 'live') this.post(msg);
+        if (mode === 'live') this.postTo(entry.worker, msg);
         else this.postRun(entry, msg);
         return {
             getContext: (select) =>
                 new Promise<EngineContextSnapshot | null>((resolve) => {
                     const reqId = ++this.reqId;
                     this.contextWaits.set(reqId, resolve);
-                    this.post({ kind: 'getContext', sessionId, reqId, select });
+                    this.postTo(entry.worker, { kind: 'getContext', sessionId, reqId, select });
                 }),
             stop: () => {
-                this.post({ kind: 'stop', sessionId });
+                this.postTo(entry.worker, { kind: 'stop', sessionId });
                 entry.footprints?.stop();
+                entry.slot.sessions.delete(sessionId);
                 this.sessions.delete(sessionId);
             },
             update: (inputs, props) => {
                 const msg: MainToWorker = { kind: 'update', sessionId, inputs, ...(props ? { props } : {}) };
                 if (mode === 'live') {
-                    this.post(msg);
+                    this.postTo(entry.worker, msg);
                     entry.footprints?.runStarted(true); // the worker re-streams
                 } else this.postRun(entry, msg);
             },
             setVisibleRange: (range) => {
-                if (mode === 'live') this.post({ kind: 'setVisibleRange', sessionId, range });
+                if (mode === 'live') this.postTo(entry.worker, { kind: 'setVisibleRange', sessionId, range });
                 else this.postRun(entry, { kind: 'setVisibleRange', sessionId, range });
             },
             notifyBars: (reason) => this.notifyBars(sessionId, reason),
@@ -204,24 +254,32 @@ export class PineWorkerEngine implements ScriptingEngine {
      * worker sees the deepened history on the `'complete'` (or next tick) run. This also keeps
      * the pending-run bookkeeping honest (a posted-but-skipped run would jam the coalescing).
      */
-    private notifyBars(sessionId: number, reason?: 'backfill' | 'complete'): void {
+    private notifyBars(sessionId: number, reason?: 'backfill' | 'complete', forceRestart = false): void {
         if (reason === 'backfill') return;
         const s = this.sessions.get(sessionId);
         if (!s) return;
         if (s.mode === 'live') {
             const bars = this.barsOf(s.req);
             if (reason === 'complete') {
-                // Backfill finished: (re)start the stream over the FULL history in one snapshot.
-                this.post({ kind: 'bars', sessionId, bars, restart: true });
-                s.lastSentTime = bars[bars.length - 1]?.time ?? 0;
-                s.footprints?.runStarted(true);
-                return;
+                // Skip redundant full restarts when the stream already started over the exact
+                // same historical prefix (e.g. a no-op backfill complete that prepended no bars),
+                // unless forced (e.g. footprint history arrived for existing bars).
+                const prefixUnchanged = !forceRestart && !s.deferred && bars.length > 0 && s.firstSentTime > 0 && bars[0]!.time === s.firstSentTime;
+                if (!prefixUnchanged) {
+                    // Backfill finished (or older history prepended): (re)start over full depth.
+                    this.postTo(s.worker, { kind: 'bars', sessionId, bars, restart: true });
+                    s.deferred = false;
+                    s.firstSentTime = bars[0]?.time ?? 0;
+                    s.lastSentTime = bars[bars.length - 1]?.time ?? 0;
+                    s.footprints?.runStarted(true);
+                    return;
+                }
             }
             // A tick: ship only the bars at/after the last sent one (>= — the forming bar
             // keeps its open time across updates; a heal's whole range arrives the same way).
             const tail = bars.filter((b) => b.time >= s.lastSentTime);
             if (tail.length === 0) return;
-            this.post({ kind: 'bars', sessionId, bars: tail });
+            this.postTo(s.worker, { kind: 'bars', sessionId, bars: tail });
             s.lastSentTime = tail[tail.length - 1]!.time;
             return;
         }
@@ -235,7 +293,7 @@ export class PineWorkerEngine implements ScriptingEngine {
     /** Post a message that triggers exactly one worker run (acked by one `done`/`error`). */
     private postRun(entry: SessionEntry, msg: MainToWorker): void {
         entry.pendingRuns += 1;
-        this.post(msg);
+        this.postTo(entry.worker, msg);
     }
 
     /** A worker run finished (`done` or `error`): flush a coalesced bar notification, if any. */
@@ -249,29 +307,65 @@ export class PineWorkerEngine implements ScriptingEngine {
         }
     }
 
-    /** Terminate the worker (no port hook calls this yet; exposed for host cleanup). */
+    /** Terminate all workers (prepare worker + execution pool). */
     terminate(): void {
-        this.worker?.terminate();
-        this.worker = null;
+        const unique = new Set<WorkerLike>();
+        if (this.prepWorker) unique.add(this.prepWorker);
+        for (const slot of this.execWorkers) unique.add(slot.worker);
+        for (const w of unique) w.terminate();
+        this.prepWorker = null;
+        this.execWorkers.length = 0;
+        this.sessions.clear();
     }
 
     private barsOf(req: ExecutionRequest): OHLCV[] {
         return (req.getBars ?? ((): OHLCV[] => req.bars))();
     }
 
-    private workerInstance(): WorkerLike {
-        if (!this.worker) {
-            this.worker = this.spawn();
-            this.worker.addEventListener('message', (e) => this.onMessage(e.data as WorkerToMain));
+    private attachWorker(worker: WorkerLike): WorkerLike {
+        if (!this.attachedWorkers.has(worker)) {
+            this.attachedWorkers.add(worker);
+            worker.addEventListener('message', (e) => this.onMessage(worker, e.data as WorkerToMain));
         }
-        return this.worker;
+        return worker;
     }
 
-    private post(msg: MainToWorker): void {
-        this.workerInstance().postMessage(msg);
+    private prepareWorker(): WorkerLike {
+        if (!this.prepWorker) {
+            this.prepWorker = this.attachWorker(this.spawn());
+        }
+        return this.prepWorker;
     }
 
-    private onMessage(msg: WorkerToMain): void {
+    private acquireExecSlot(sessionId: number): ExecWorkerSlot {
+        // Reuse an idle worker if available; otherwise grow pool up to poolSize; otherwise pick least-loaded.
+        const idle = this.execWorkers.find((slot) => slot.sessions.size === 0);
+        if (idle) {
+            idle.sessions.add(sessionId);
+            return idle;
+        }
+        if (this.execWorkers.length < this.poolSize) {
+            const slot: ExecWorkerSlot = {
+                worker: this.attachWorker(this.spawn()),
+                sessions: new Set([sessionId]),
+            };
+            this.execWorkers.push(slot);
+            return slot;
+        }
+        let best = this.execWorkers[0]!;
+        for (let i = 1; i < this.execWorkers.length; i += 1) {
+            const cand = this.execWorkers[i]!;
+            if (cand.sessions.size < best.sessions.size) best = cand;
+        }
+        best.sessions.add(sessionId);
+        return best;
+    }
+
+    private postTo(worker: WorkerLike, msg: MainToWorker): void {
+        worker.postMessage(msg);
+    }
+
+    private onMessage(sourceWorker: WorkerLike, msg: WorkerToMain): void {
         switch (msg.kind) {
             case 'prepared': {
                 const p = this.prepares.get(msg.reqId);
@@ -306,13 +400,13 @@ export class PineWorkerEngine implements ScriptingEngine {
                 return;
             }
             case 'fetchSeries':
-                void this.serveFetch(msg.reqId, msg.symbol, msg.timeframe, msg.range);
+                void this.serveFetch(sourceWorker, msg.reqId, msg.symbol, msg.timeframe, msg.range);
                 return;
             case 'fetchFootprints':
-                void this.serveFootprints(msg.reqId, msg.sessionId, msg.symbol, msg.timeframe, msg.range);
+                void this.serveFootprints(sourceWorker, msg.reqId, msg.sessionId, msg.symbol, msg.timeframe, msg.range);
                 return;
             case 'resolveImport':
-                void this.serveImport(msg.reqId, msg.path, msg.info);
+                void this.serveImport(sourceWorker, msg.reqId, msg.path, msg.info);
                 return;
             case 'contextResult': {
                 const waiter = this.contextWaits.get(msg.reqId);
@@ -328,16 +422,16 @@ export class PineWorkerEngine implements ScriptingEngine {
      * live session's `fetchSeries` works — they all route to the same chart-level
      * cache-backed gateway (same provider, neutral by (symbol, timeframe)).
      */
-    private async serveFetch(reqId: number, symbol: string, timeframe: string, range: BarRange): Promise<void> {
+    private async serveFetch(worker: WorkerLike, reqId: number, symbol: string, timeframe: string, range: BarRange): Promise<void> {
         const fetchSeries = [...this.sessions.values()].find((s) => s.req.fetchSeries)?.req.fetchSeries;
         if (!fetchSeries) {
-            this.post({ kind: 'fetchSeriesResult', reqId, bars: [] });
+            this.postTo(worker, { kind: 'fetchSeriesResult', reqId, bars: [] });
             return;
         }
         try {
-            this.post({ kind: 'fetchSeriesResult', reqId, bars: await fetchSeries(symbol, timeframe, range) });
+            this.postTo(worker, { kind: 'fetchSeriesResult', reqId, bars: await fetchSeries(symbol, timeframe, range) });
         } catch (err) {
-            this.post({ kind: 'fetchSeriesResult', reqId, error: err instanceof Error ? err.message : String(err), ...(isSeriesRefusal(err) ? { refusal: refusalFields(err) } : {}) });
+            this.postTo(worker, { kind: 'fetchSeriesResult', reqId, error: err instanceof Error ? err.message : String(err), ...(isSeriesRefusal(err) ? { refusal: refusalFields(err) } : {}) });
         }
     }
 
@@ -347,27 +441,27 @@ export class PineWorkerEngine implements ScriptingEngine {
      * host bug — answer empty rather than hang the script's await. So does the ask of a
      * session stopped meanwhile, whose run posts nothing.
      */
-    private async serveFootprints(reqId: number, sessionId: number, symbol: string, timeframe: string, range: FootprintRange): Promise<void> {
+    private async serveFootprints(worker: WorkerLike, reqId: number, sessionId: number, symbol: string, timeframe: string, range: FootprintRange): Promise<void> {
         const watch = this.sessions.get(sessionId)?.footprints;
         if (!watch) {
-            this.post({ kind: 'fetchFootprintsResult', reqId, bars: [] });
+            this.postTo(worker, { kind: 'fetchFootprintsResult', reqId, bars: [] });
             return;
         }
         try {
-            this.post({ kind: 'fetchFootprintsResult', reqId, bars: await watch.ask(symbol, timeframe, range) });
+            this.postTo(worker, { kind: 'fetchFootprintsResult', reqId, bars: await watch.ask(symbol, timeframe, range) });
         } catch (err) {
-            this.post({ kind: 'fetchFootprintsResult', reqId, error: err instanceof Error ? err.message : String(err) });
+            this.postTo(worker, { kind: 'fetchFootprintsResult', reqId, error: err instanceof Error ? err.message : String(err) });
         }
     }
 
     /** Answer a worker's library request from the engine's `importResolver` (null: unknown library). */
-    private async serveImport(reqId: number, path: string, info: PineLibraryImport): Promise<void> {
+    private async serveImport(worker: WorkerLike, reqId: number, path: string, info: PineLibraryImport): Promise<void> {
         const resolver = this.importResolver;
         try {
             const source = !resolver ? null : typeof resolver === 'function' ? await resolver(path, info) : await resolver.resolve(path, info);
-            this.post({ kind: 'resolveImportResult', reqId, source: source ?? null });
+            this.postTo(worker, { kind: 'resolveImportResult', reqId, source: source ?? null });
         } catch (err) {
-            this.post({ kind: 'resolveImportResult', reqId, error: err instanceof Error ? err.message : String(err) });
+            this.postTo(worker, { kind: 'resolveImportResult', reqId, error: err instanceof Error ? err.message : String(err) });
         }
     }
 }
