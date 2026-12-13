@@ -2,6 +2,14 @@
 
 All notable changes to Vela-pinets, newest first.
 
+## [Unreleased]
+
+### Fixed
+
+- **`color.blue` input default matches Pine / PineTS (`#2962FF`).** `PINE_COLOR_CONSTANTS.blue`
+  in `inputsMeta` previously mapped `color.blue` to `#2196F3`, causing `input.color(color.blue)`
+  defaults to diverge from PineTS's runtime `color.blue` (`#2962FF`).
+
 ## [v0.3.6]
 
 ### Changed

@@ -50,10 +50,11 @@ describe('mapInputs — PineTS input meta → InputSchema', () => {
         const out = mapInputs([
             raw({ type: 'color', defval: 'color.teal' }),
             raw({ type: 'color', defval: 'color.red' }),
+            raw({ type: 'color', defval: 'color.blue' }),
             raw({ type: 'color', defval: 'teal' }),
             raw({ type: 'color', defval: 'Color.GRAY' }), // case-insensitive
         ]);
-        expect(out.map((o) => o.defval)).toEqual(['#089981', '#F23645', '#089981', '#787B86']);
+        expect(out.map((o) => o.defval)).toEqual(['#089981', '#F23645', '#2962FF', '#089981', '#787B86']);
     });
 
     it('passes already-resolved color defaults through unchanged (hex, hex8, rgb/rgba)', () => {

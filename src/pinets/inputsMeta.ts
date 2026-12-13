@@ -61,7 +61,7 @@ function isNumericType(type: InputType): boolean {
 const PINE_COLOR_CONSTANTS: Record<string, string> = {
     aqua: '#00BCD4',
     black: '#363A45',
-    blue: '#2196F3',
+    blue: '#2962FF',
     fuchsia: '#E040FB',
     gray: '#787B86',
     green: '#4CAF50',
