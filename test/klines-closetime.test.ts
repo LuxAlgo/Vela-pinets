@@ -3,10 +3,13 @@
 // runtime now computes it template-locally from the chart syminfo — the last intraday
 // bucket runs short, a daily bar closes at the session end, a trading-day roll span
 // (futures 1700-1600) closes next-day, and continuous markets emit nothing at all.
-import { describe, it, expect } from 'vitest';
+import { afterAll, beforeAll, describe, it, expect } from 'vitest';
 import type { OHLCV, IndicatorModel } from '@luxalgo/vela/plugin';
+import { PineEngine } from '../src/pinets/PineEngine';
+import { PineWorkerEngine } from '../src/pinets-worker/PineWorkerEngine';
 import { toKlines } from '../src/klines';
 import { indicatorFor, runPineStatic, openLiveStream, preparePine } from '../src/pinets/runtime';
+import { loadLoopbackWorker } from './fixtures/loopbackWorker';
 
 const NY = { timezone: 'America/New_York', session: '0930-1600', session_extended: '0400-2000' };
 const CME = { timezone: 'America/Chicago', session: '0830-1515', session_extended: '1700-1600' };
@@ -18,6 +21,29 @@ const cmeT = (d: number, h: number, m: number): number => Date.UTC(2026, 0, d, h
 const bar = (time: number): OHLCV => ({ time, open: 1, high: 2, low: 0.5, close: 1.5, volume: 1 });
 
 describe('toKlines closeTime (session markets)', () => {
+    it('uses the explicit close for each time bar that supplies one across intraday, daily, weekly and monthly timeframes', () => {
+        const bars = [bar(nyT(12, 14, 30)), { ...bar(nyT(12, 15, 30)), closeTime: nyT(12, 15, 45) }];
+        expect(toKlines(bars, '60', NY).map((k) => k.closeTime)).toEqual([nyT(12, 15, 30), nyT(12, 15, 45)]);
+        const dailyClose = nyT(12, 13, 0);
+        expect(toKlines([{ ...bar(nyT(12, 9, 30)), closeTime: dailyClose }], '1D', NY).map((k) => k.closeTime)).toEqual([dailyClose]);
+        const weeklyClose = nyT(16, 16, 0);
+        expect(toKlines([bar(nyT(12, 9, 30)), { ...bar(nyT(12, 9, 30)), closeTime: weeklyClose }], '1W', NY).map((k) => k.closeTime)).toEqual([undefined, weeklyClose]);
+        const monthlyClose = Date.UTC(2026, 1, 1);
+        expect(toKlines([{ ...bar(Date.UTC(2026, 0, 1)), closeTime: monthlyClose }], '1M', NY).map((k) => k.closeTime)).toEqual([monthlyClose]);
+    });
+
+    it('ignores invalid explicit closeTime values and falls back to session close or undefined', () => {
+        const open = nyT(12, 14, 30);
+        const invalidValues: unknown[] = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, open, open - 1, '123456', null];
+        for (const bad of invalidValues) {
+            const input = [{ ...bar(open), closeTime: bad as number }];
+            expect(toKlines(input, '60', NY)[0]!.closeTime).toBe(nyT(12, 15, 30));
+            expect(toKlines(input, '1W', NY)[0]!.closeTime).toBeUndefined();
+            expect(toKlines(input, '1M', NY)[0]!.closeTime).toBeUndefined();
+            expect(toKlines(input, '60', { timezone: 'Etc/UTC', session: '24x7' })[0]!.closeTime).toBeUndefined();
+        }
+    });
+
     it('equities 1h: full buckets close at open+1h, the LAST bucket at the session end', () => {
         const opens = [nyT(12, 9, 30), nyT(12, 10, 30), nyT(12, 15, 30)];
         const ks = toKlines(opens.map(bar), '60', NY);
@@ -104,12 +130,55 @@ describe('time_close through a real PineTS run', () => {
     });
 });
 
+describe('explicit time_close through both engines', () => {
+    let loopback: Awaited<ReturnType<typeof loadLoopbackWorker>>;
+    beforeAll(async () => {
+        loopback = await loadLoopbackWorker();
+    });
+    afterAll(() => loopback.restore());
+
+    const engines = {
+        PineEngine: () => new PineEngine(),
+        PineWorkerEngine: () => new PineWorkerEngine({ createWorker: () => loopback.worker }),
+    };
+
+    it.each(Object.entries(engines))('%s reads explicit closes from the chart and from request.security', async (_name, create) => {
+        const engine = create();
+        const source = `${SOURCE}plot(request.security("OTHER", "60", time_close), "other tc")`;
+        const prepared = await engine.prepare(source, 'explicit-tc');
+        const time = Date.UTC(2026, 0, 12, 10);
+        const chartBar = { ...bar(time), closeTime: time + 20 * 60_000 };
+        const otherBar = { ...bar(time), closeTime: time + 15 * 60_000 };
+        const bars = [chartBar];
+        let stop: (() => void) | undefined;
+        try {
+            const model = await new Promise<IndicatorModel>((resolve, reject) => {
+                const session = engine.execute({
+                    prepared,
+                    market: { symbol: 'CHART', timeframe: '60' },
+                    bars,
+                    getBars: () => bars,
+                    inputs: {},
+                    mode: 'static',
+                    fetchSeries: async () => [otherBar],
+                }, { onModel: resolve, onError: reject });
+                stop = () => session.stop();
+            });
+            expect(model.series.find((s) => s.title === 'tc')).toMatchObject({ points: [{ value: chartBar.closeTime }] });
+            expect(model.series.find((s) => s.title === 'other tc')).toMatchObject({ points: [{ value: otherBar.closeTime }] });
+        } finally {
+            stop?.();
+        }
+    });
+});
+
 describe('toKlines closeTime (tick timeframes)', () => {
     it('closes every bar before the last at the next bar open and leaves the forming bar open', () => {
         const t = Date.UTC(2026, 0, 12, 10, 0, 0);
         const bars = [bar(t), bar(t + 1_200), bar(t + 1_201), bar(t + 5_000)];
+        const timedBars = bars.map((b) => ({ ...b, closeTime: b.time + 600 }));
         for (const tf of ['1T', '10T', 'T', '100t']) {
-            const ks = toKlines(bars, tf, NY);
+            const ks = toKlines(timedBars, tf, NY);
             expect(ks.map((k) => k.closeTime)).toEqual([t + 1_200, t + 1_201, t + 5_000, undefined]);
         }
         // Single bar has no successor yet — still forming.

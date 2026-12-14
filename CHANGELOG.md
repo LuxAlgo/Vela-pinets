@@ -2,6 +2,16 @@
 
 All notable changes to Vela-pinets, newest first.
 
+## [Unreleased]
+
+### Added
+
+- **Data providers can specify when each time-based bar closes.** Both engines and
+  `@luxalgo/vela-pinets/klines` honor a bar's optional exclusive `closeTime` (finite
+  Unix milliseconds strictly greater than `time`) for Pine's `time_close`, including on
+  secondary series, so scripts can see the actual close on early-close days and calendar
+  periods. Invalid values fall back cleanly, and tick bars continue to ignore it.
+
 ## [v0.3.8]
 
 ### Added

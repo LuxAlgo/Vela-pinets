@@ -56,6 +56,25 @@ describe('makeLiveProvider (streaming provider contract)', () => {
         expect(await p.getMarketData('TEST', '60', undefined, sDate)).toHaveLength(1);
     });
 
+    it('serves the tail when only its closeTime changes and falls back cleanly on invalid closeTime', async () => {
+        const b = bar(0);
+        const bars: Array<OHLCV & { closeTime?: number }> = [{ ...b, closeTime: b.time + 3_600_000 }];
+        const p = makeLiveProvider(() => bars, () => MARKET, undefined);
+        await p.getMarketData('TEST', '60', undefined, b.time); // prime the signature
+        expect(await p.getMarketData('TEST', '60', undefined, b.time)).toEqual([]);
+
+        const closeTime = b.time + 1_800_000;
+        bars[0] = { ...b, closeTime };
+        expect(await p.getMarketData('TEST', '60', undefined, b.time)).toMatchObject([{ closeTime }]);
+        expect(await p.getMarketData('TEST', '60', undefined, b.time)).toEqual([]);
+
+        bars[0] = { ...b, closeTime: Number.NaN };
+        const fallback = (await p.getMarketData('TEST', '60', undefined, b.time)) as Array<{ closeTime?: number }>;
+        expect(fallback).toHaveLength(1);
+        expect(fallback[0]!.closeTime).toBeUndefined();
+        expect(await p.getMarketData('TEST', '60', undefined, b.time)).toEqual([]);
+    });
+
     it('routes non-chart series to the fetchSeries gateway', async () => {
         const bars = [bar(0)];
         let asked: { sym: string; tf: string } | null = null;

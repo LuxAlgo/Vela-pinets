@@ -67,6 +67,17 @@ describe('seriesEnd', () => {
         expect(seriesEnd(toKlines(bars(1), '1W'), '1W')).toBeUndefined();
         expect(seriesEnd([], '60')).toBeUndefined();
     });
+
+    it('honors valid explicit closeTime on weekly and monthly bars', () => {
+        const weeklyEnd = Date.UTC(2026, 0, 16, 21, 0);
+        const monthlyEnd = Date.UTC(2026, 1, 1);
+        const weekly = toKlines([{ time: T0, open: 1, high: 2, low: 0.5, close: 1.5, volume: 10, closeTime: weeklyEnd }], '1W', NY.symbolInfo);
+        const monthly = toKlines([{ time: Date.UTC(2026, 0, 1), open: 1, high: 2, low: 0.5, close: 1.5, volume: 10, closeTime: monthlyEnd }], '1M', NY.symbolInfo);
+        expect(weekly[0]!.closeTime).toBe(weeklyEnd);
+        expect(seriesEnd(weekly, '1W')).toBe(weeklyEnd);
+        expect(monthly[0]!.closeTime).toBe(monthlyEnd);
+        expect(seriesEnd(monthly, '1M')).toBe(monthlyEnd);
+    });
 });
 
 describe('chart addressing', () => {
