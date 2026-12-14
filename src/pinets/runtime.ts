@@ -415,10 +415,10 @@ function isTickTimeframe(tf: string | undefined): boolean {
  *    and closes at the next bar's open (capped at `now` when supplied so clock skew or a
  *    same-millisecond burst never misses `barstate.isconfirmed`). The newest bar emits no
  *    `closeTime` (it is still forming until another bar opens).
- *  - On a fixed timeframe with a session-market syminfo, each kline carries its session
- *    {@link sessionCloser | closeTime}; continuous markets (and W/M) emit none and the
- *    engine's `open + tf` net applies. */
-export function toKlines(bars: OHLCV[], tf?: string, syminfo?: unknown, now?: number): Array<Record<string, number>> {
+ *  - On a time-based timeframe, a bar's explicit exclusive `closeTime` takes precedence.
+ *    Otherwise, use the {@link sessionCloser | session close} when available and leave
+ *    PineTS to derive the close from the timeframe in other cases. */
+export function toKlines(bars: (OHLCV & { closeTime?: number })[], tf?: string, syminfo?: unknown, now?: number): Array<Record<string, number>> {
     const tick = isTickTimeframe(tf);
     const closer = tick ? null : sessionCloser(bars, tf, syminfo);
     return bars.map((b, i) => {
@@ -428,7 +428,7 @@ export function toKlines(bars: OHLCV[], tf?: string, syminfo?: unknown, now?: nu
             const next = bars[i + 1];
             if (next) ct = now != null ? Math.min(next.time, now) : next.time;
         } else {
-            ct = closer?.(b.time);
+            ct = b.closeTime ?? closer?.(b.time);
         }
         if (ct != null) k.closeTime = ct;
         return k;
@@ -525,7 +525,7 @@ export function makeLiveProvider(getBars: () => OHLCV[], getMarket: () => Execut
             // Streaming update: only the forming candle + any newer bars.
             const tail = klines.filter((k) => (k.openTime ?? 0) >= sDate);
             const last = tail[tail.length - 1];
-            const sig = last ? `${tail.length}|${last.openTime}|${last.close}|${last.high}|${last.low}|${last.volume}` : '';
+            const sig = last ? `${tail.length}|${last.openTime}|${last.close}|${last.high}|${last.low}|${last.volume}|${last.closeTime}` : '';
             if (!dirty && sig === lastKey) return []; // unchanged → no re-execution
             dirty = false;
             lastKey = sig;

@@ -122,6 +122,15 @@ The package also ships self-contained browser builds for script-tag usage:
 engines to `window.VelaPinets`. Load Vela's `vela.global.js` first so
 `@luxalgo/vela` resolves to the page's `window.Vela`.
 
+## Bar close times
+
+Time-based bars can carry an optional `closeTime`, the exclusive end of the bar in Unix
+milliseconds. Both engines use it for Pine's `time_close` on chart bars and on
+secondary bars fetched by `request.security()`. This supports early closes and
+calendar periods.
+When the field is absent, the engines use the session close when available and fall
+back to PineTS's timeframe calculation. A tick bar closes when its successor opens.
+
 ## Strategies
 
 A `strategy()` script runs through the same engine as an indicator. PineTS's
