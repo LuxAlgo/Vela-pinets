@@ -2,6 +2,14 @@
 
 All notable changes to Vela-pinets, newest first.
 
+## [Unreleased]
+
+### Added
+
+- **Data providers can specify when each time-based bar closes.** Both engines use a
+  bar's optional `closeTime` for Pine's `time_close`, including on secondary series, so
+  scripts can see the actual close on early-close days and calendar periods.
+
 ## [v0.3.6]
 
 ### Changed
