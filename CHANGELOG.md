@@ -2,6 +2,16 @@
 
 All notable changes to Vela-pinets, newest first.
 
+## [v0.3.7]
+
+### Changed
+
+- **The worker bundle carries PineTS 0.13.2.** Its messages for an unknown time zone or
+  format in `str.format_time()`, and for strategy orders with an invalid `qty`,
+  `qty_percent`, reused id or missing exit condition, are reworded. The same calls are
+  rejected as before. The `pinets` peer range stays `>=0.13.0`, so the in-process engine
+  runs whichever PineTS the host installs; upgrade it to 0.13.2 for the same messages there.
+
 ## [v0.3.6]
 
 ### Changed
