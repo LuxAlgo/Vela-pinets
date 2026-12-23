@@ -52,6 +52,8 @@ executes is.
   `strategy()` arguments (`initial_capital`, `precision`, …) as a props schema. Vela
   shows them on the settings dialog's **Properties** tab; hosts override them via
   `addIndicator({ props })` / `handle.setProps()`.
+- **Data helpers**: `@luxalgo/vela-pinets/klines` exports the conversions the engines
+  use to hand a market to PineTS, for [running Pine on your own data](#your-own-data-luxalgovela-pinetsklines).
 - **Browser builds**: `vela-pinets.global.js` / `.global.min.js` expose
   `window.VelaPinets` for script-tag usage. Load `vela.global.js` first.
 
@@ -61,7 +63,7 @@ executes is.
 npm install @luxalgo/vela-pinets @luxalgo/vela pinets
 ```
 
-`@luxalgo/vela` and `pinets` are peers of the whole package: the published entry
+`@luxalgo/vela` and `pinets` are peers of the whole package: the main entry
 imports both unconditionally, so each must resolve whichever engine you pick. Vela
 is a peer rather than a dependency for the same reason the browser build maps it
 onto `window.Vela` — a second copy would duplicate the SDK registries, not just the
@@ -229,6 +231,36 @@ const engine = new PineWorkerEngine({ importResolver });
 
 A script importing a library the resolver does not know fails to prepare, with an error
 naming the import. Without a resolver, a script with an `import` fails to run.
+
+## Your own data (`@luxalgo/vela-pinets/klines`)
+
+Data that reaches the chart through a Vela provider is converted for you. To run PineTS
+on your own bars outside the chart, use the same conversion the engines do:
+
+```ts
+import { PineTS } from 'pinets';
+import { toKlines } from '@luxalgo/vela-pinets/klines';
+
+const klines = toKlines(bars, '60', symbolInfo); // bars: Vela's OHLCV[], oldest first
+const context = await new PineTS(klines, 'AAPL', '60').run(source);
+```
+
+Pass the timeframe and the symbol info: on a market with trading sessions they set each
+bar's `closeTime`, so a 15:30 hourly bar closes at 16:00. Markets that trade around the
+clock, and weekly or monthly bars, get no `closeTime`, and PineTS applies the timeframe.
+Holidays and early closes are not accounted for.
+
+| Export | What it does |
+| --- | --- |
+| `toKlines(bars, timeframe?, symbolInfo?, now?)` | Converts Vela bars to `PineKline[]`. On tick timeframes a bar closes when the next one opens, never later than `now`. |
+| `seriesEnd(klines, timeframe)` | When the last bar closes, or `undefined` if that is not known. |
+| `syminfoForSymbol(market, symbol?)` | Pine's `syminfo` for the market's symbol, or a placeholder for another one. |
+| `chartTickerOf(market)` | The ticker PineTS must be given for the chart's own series (`SYM;heikinashi` on Heikin Ashi). |
+| `isChartSeries(symbol, timeframe, market)` | Whether a PineTS data request is for the chart's own series, or for another one a script asked for. |
+
+The last three help when you write a PineTS data provider rather than pass an array.
+This entry loads neither `pinets` nor the worker, so importing it does not pull in the
+engines. It is not part of the browser builds.
 
 ## Development
 

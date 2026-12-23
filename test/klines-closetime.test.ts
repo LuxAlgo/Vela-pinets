@@ -5,7 +5,8 @@
 // (futures 1700-1600) closes next-day, and continuous markets emit nothing at all.
 import { describe, it, expect } from 'vitest';
 import type { OHLCV, IndicatorModel } from '@luxalgo/vela/plugin';
-import { toKlines, indicatorFor, runPineStatic, openLiveStream, preparePine } from '../src/pinets/runtime';
+import { toKlines } from '../src/klines';
+import { indicatorFor, runPineStatic, openLiveStream, preparePine } from '../src/pinets/runtime';
 
 const NY = { timezone: 'America/New_York', session: '0930-1600', session_extended: '0400-2000' };
 const CME = { timezone: 'America/Chicago', session: '0830-1515', session_extended: '1700-1600' };
