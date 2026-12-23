@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { PineEngine } from '../src/pinets/PineEngine';
 import { PineWorkerEngine } from '../src/pinets-worker/PineWorkerEngine';
-import { syminfoForSymbol, makeLiveProvider } from '../src/pinets/runtime';
+import { syminfoForSymbol } from '../src/klines';
+import { makeLiveProvider } from '../src/pinets/runtime';
 import { loadLoopbackWorker } from './fixtures/loopbackWorker';
 import type { ExecutionMarket, OHLCV, IndicatorModel, LineLikeSeries, SymbolInfo } from '@luxalgo/vela/plugin';
 
