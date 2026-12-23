@@ -53,7 +53,7 @@ export default defineConfig([
     // Library build — ESM + CJS + types; Vela and pinets stay external (the peers).
     {
         name: 'lib',
-        entry: { index: 'src/index.ts' },
+        entry: { index: 'src/index.ts', klines: 'src/klines.ts' },
         format: ['esm', 'cjs'],
         dts: true,
         sourcemap: false,

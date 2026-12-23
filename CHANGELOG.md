@@ -2,6 +2,17 @@
 
 All notable changes to Vela-pinets, newest first.
 
+## [v0.3.8]
+
+### Added
+
+- **The engines' data helpers are public, in `@luxalgo/vela-pinets/klines`.** A host that
+  runs PineTS on its own data can import `toKlines`, the conversion both engines apply to a
+  chart's bars, session close times included, instead of copying it. `seriesEnd`,
+  `syminfoForSymbol`, `chartTickerOf` and `isChartSeries` come with it, for hosts writing
+  their own PineTS data provider. The entry loads neither `pinets` nor the worker. The
+  engines behave as before.
+
 ## [v0.3.7]
 
 ### Changed

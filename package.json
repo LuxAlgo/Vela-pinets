@@ -1,6 +1,6 @@
 {
   "name": "@luxalgo/vela-pinets",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "description": "Run Pine Script® indicators and strategies on Vela's open-source core: the PineTS engine addon by LuxAlgo, in-process or in a Web Worker, through Vela's public ScriptingEngine port.",
   "license": "AGPL-3.0-only",
   "author": "LuxAlgo",
@@ -23,6 +23,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "require": "./dist/index.cjs"
+    },
+    "./klines": {
+      "types": "./dist/klines.d.ts",
+      "import": "./dist/klines.js",
+      "require": "./dist/klines.cjs"
     }
   },
   "files": [
