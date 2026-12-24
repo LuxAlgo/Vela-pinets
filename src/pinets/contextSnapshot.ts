@@ -32,8 +32,21 @@ function cloneable(v: unknown): unknown {
  * per-bar buffers — a host wanting the history asks for the plot instead.
  */
 function currentValue(v: unknown): unknown {
-    const data = Array.isArray(v) ? v : v != null && typeof v === 'object' && Array.isArray((v as { data?: unknown }).data) ? (v as { data: unknown[] }).data : null;
-    return cloneable(data ? data[data.length - 1] : v);
+    let cur: unknown = Array.isArray(v) ? v[v.length - 1] : v;
+    // Unwrap `{ data: [...] }` series buffers and `plot()`/`hline()` return handles
+    // (which may themselves sit inside a per-bar series array and hold 10k+ bar points).
+    if (cur != null && typeof cur === 'object' && Array.isArray((cur as { data?: unknown }).data)) {
+        const obj = cur as { data: unknown[]; _plotKey?: unknown; _callsiteId?: unknown };
+        const last = obj.data[obj.data.length - 1];
+        if (obj._plotKey !== undefined || obj._callsiteId !== undefined) {
+            cur = last != null && typeof last === 'object' && 'value' in last
+                ? (last as { value?: unknown }).value
+                : last;
+        } else {
+            cur = last;
+        }
+    }
+    return cloneable(cur);
 }
 
 /**

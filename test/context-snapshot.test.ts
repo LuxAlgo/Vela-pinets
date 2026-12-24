@@ -144,4 +144,30 @@ describe('snapshotFromCtx', () => {
         expect(s.barIndex).toBe(41);
         expect(s.strategy?.equity).toBe(10_500);
     });
+
+    it('unwraps plot() return handles stored in series variables instead of cloning full bar arrays', () => {
+        const plotHandle = {
+            _plotKey: 'KC Bottom Min',
+            _callsiteId: '#4',
+            title: 'KC Bottom Min',
+            options: { color: '#00E676B3', linewidth: 1 },
+            data: [
+                { time: 1, value: 100.25 },
+                { time: 2, value: 101.5 },
+            ],
+        };
+        const handleCtx = {
+            ...ctx,
+            let: {
+                glb1_p_botMin: [plotHandle, plotHandle],
+                glb1_directPlot: plotHandle,
+                glb1_nestedArr: [[1, 2], [3, 4]],
+            },
+        };
+        const snap = snapshotFromCtx(handleCtx, 'streaming', ['variables']);
+        expect(snap.variables.p_botMin).toBe(101.5);
+        expect(snap.variables.directPlot).toBe(101.5);
+        // Genuine Pine array<float> series still returns the current bar's array.
+        expect(snap.variables.nestedArr).toEqual([3, 4]);
+    });
 });
