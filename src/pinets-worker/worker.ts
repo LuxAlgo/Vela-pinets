@@ -66,6 +66,32 @@ interface Session {
     footprints: FootprintSource | undefined;
     /** The proxied gateway, per session: a series the source refused is never asked for again. */
     fetchSeries: FetchSeries;
+    /** Progressive Stage 1 tail size (0 = disabled, single full pass). */
+    tailBars: number;
+    /** Monotonic generation counter to cancel stale Stage 1 previews or pending Stage 2 timers. */
+    gen: number;
+    /** Deferred Stage 2 full-history stream timer (live sessions only). */
+    stage2Timer: ReturnType<typeof setTimeout> | null;
+}
+
+function effectiveCalcBarsCount(s: Session): number {
+    const raw = s.props.calc_bars_count ?? s.prepared.props?.find((p) => p.key === 'calc_bars_count')?.defval;
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : 0;
+}
+
+/** True when two-stage tail-first execution should run a fast preview before full history. */
+function shouldUseProgressiveTail(s: Session): boolean {
+    if (s.tailBars <= 0 || s.bars.length <= s.tailBars * 2) return false;
+    const calcBars = effectiveCalcBarsCount(s);
+    if (calcBars > 0 && calcBars <= s.tailBars) return false;
+    return true;
+}
+
+function clearStage2Timer(s: Session): void {
+    if (s.stage2Timer !== null) {
+        clearTimeout(s.stage2Timer);
+        s.stage2Timer = null;
+    }
 }
 
 /** A session's `error` message — a source's refusal keeps its fields, so the main thread rebuilds the same error. */
@@ -139,13 +165,8 @@ function applyWorkerBar(s: Session, bar: OHLCV): void {
     // older than the tip → stale duplicate from a tail overlap, drop
 }
 
-/**
- * (Re)start a live session's persistent stream over its CURRENT local array. PineTS
- * re-executes only the forming/new bars per poll from here on; the provider's
- * signature dedupe makes quiet polls free. Never starts on an empty array (the
- * stream would throw reading its last candle).
- */
-function startStream(s: Session): void {
+/** Open the persistent full-history live stream over `s.bars`. */
+function openFullLiveStream(s: Session): void {
     s.stream?.stop();
     s.stream = null;
     if (s.stopped || s.bars.length === 0) return;
@@ -169,10 +190,92 @@ function startStream(s: Session): void {
     });
 }
 
-async function runSession(s: Session): Promise<void> {
-    if (s.stopped) return;
+/**
+ * Stage 1 (fast tail preview) → Stage 2 (full-history live stream):
+ * Computes the last `s.tailBars` bars first and posts a tail-anchored model (`anchorTime`)
+ * so the chart paints immediately, then yields briefly and promotes to the full-history
+ * incremental stream. Any `stop`, `update`, or `restart` bumps `s.gen` and cancels cleanly.
+ */
+async function runLiveTailThenFull(s: Session, gen: number): Promise<void> {
     try {
         const token = s.prepared.token as PineToken;
+        const tail = s.bars.slice(-s.tailBars);
+        const outcome = await runPineStatic({
+            ind: indicatorFor(s.cache, token.source, s.inputs, s.props),
+            bars: tail,
+            market: s.market,
+            visibleRange: s.visibleRange,
+            prepared: s.prepared,
+            instanceId: token.instanceId,
+            inputs: s.inputs,
+            props: s.props,
+            fetchSeries: s.fetchSeries,
+            footprints: s.footprints,
+        });
+        if (s.stopped || s.gen !== gen) return;
+        s.lastCtx = outcome.ctx;
+        if (outcome.model) post({ kind: 'model', sessionId: s.id, model: outcome.model });
+        // Yield briefly so the main thread paints Stage 1 and merges any incoming tick deltas
+        // into `s.bars` before Stage 2 opens the full-history stream.
+        s.stage2Timer = setTimeout(() => {
+            s.stage2Timer = null;
+            if (!s.stopped && s.gen === gen) openFullLiveStream(s);
+        }, 50);
+    } catch (err) {
+        if (!s.stopped && s.gen === gen) post(errorMessage(s.id, err));
+    }
+}
+
+/**
+ * (Re)start a live session's persistent stream over its CURRENT local array. For large
+ * histories (`bars.length > tailBars * 2`), paints a fast Stage 1 tail preview first and
+ * promotes to the full-history live stream in the background.
+ */
+function startStream(s: Session): void {
+    clearStage2Timer(s);
+    s.stream?.stop();
+    s.stream = null;
+    const gen = ++s.gen;
+    if (s.stopped || s.bars.length === 0) return;
+    if (shouldUseProgressiveTail(s)) {
+        void runLiveTailThenFull(s, gen);
+        return;
+    }
+    openFullLiveStream(s);
+}
+
+async function runSession(s: Session): Promise<void> {
+    if (s.stopped) return;
+    const gen = s.gen;
+    try {
+        const token = s.prepared.token as PineToken;
+        if (shouldUseProgressiveTail(s)) {
+            const tail = s.bars.slice(-s.tailBars);
+            const preview = await runPineStatic({
+                ind: indicatorFor(s.cache, token.source, s.inputs, s.props),
+                bars: tail,
+                market: s.market,
+                visibleRange: s.visibleRange,
+                prepared: s.prepared,
+                instanceId: token.instanceId,
+                inputs: s.inputs,
+                props: s.props,
+                fetchSeries: s.fetchSeries,
+                footprints: s.footprints,
+            });
+            if (s.stopped) return;
+            if (s.gen === gen && preview.model) {
+                s.lastCtx = preview.ctx;
+                post({ kind: 'model', sessionId: s.id, model: preview.model });
+            }
+            // Yield a turn so stop/update messages can preempt Stage 2.
+            await new Promise<void>((r) => setTimeout(r, 0));
+            if (s.stopped) return;
+            if (s.gen !== gen) {
+                post({ kind: 'done', sessionId: s.id });
+                return;
+            }
+        }
         const outcome = await runPineStatic({
             ind: indicatorFor(s.cache, token.source, s.inputs, s.props),
             bars: s.bars,
@@ -226,6 +329,9 @@ ctx.addEventListener('message', (event) => {
                 lastCtx: null,
                 footprints: msg.footprints ? fetchFootprintsFor(msg.sessionId) : undefined,
                 fetchSeries: rememberRefusals(fetchSeries),
+                tailBars: msg.progressiveTailBars ?? 0,
+                gen: 0,
+                stage2Timer: null,
             };
             sessions.set(s.id, s);
             if (s.mode === 'live') {
@@ -246,7 +352,10 @@ ctx.addEventListener('message', (event) => {
                 return;
             }
             if (s.deferred) post({ kind: 'done', sessionId: s.id }); // merged; the deferred first run picks it up
-            else enqueueRun(s);
+            else {
+                s.gen += 1;
+                enqueueRun(s);
+            }
             return;
         }
         case 'setVisibleRange': {
@@ -259,7 +368,10 @@ ctx.addEventListener('message', (event) => {
                 return;
             }
             if (s.deferred) post({ kind: 'done', sessionId: s.id }); // merged; the deferred first run picks it up
-            else enqueueRun(s);
+            else {
+                s.gen += 1;
+                enqueueRun(s);
+            }
             return;
         }
         case 'notifyBars': {
@@ -267,6 +379,7 @@ ctx.addEventListener('message', (event) => {
             if (!s || s.mode === 'live') return; // live bars travel via 'bars' deltas, never full snapshots
             s.bars = msg.bars;
             s.deferred = false; // only 'complete'/tick notifications reach the worker — run now
+            s.gen += 1;
             enqueueRun(s);
             return;
         }
@@ -295,6 +408,8 @@ ctx.addEventListener('message', (event) => {
             const s = sessions.get(msg.sessionId);
             if (s) {
                 s.stopped = true;
+                s.gen += 1;
+                clearStage2Timer(s);
                 s.stream?.stop(); // null-safe: a deferred live session never started
             }
             sessions.delete(msg.sessionId);

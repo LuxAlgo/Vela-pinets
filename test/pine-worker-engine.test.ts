@@ -340,4 +340,77 @@ describe('PineWorkerEngine (proxy)', () => {
         fake.reply({ kind: 'error', sessionId: sid, message: 'boom' });
         expect(errs[0]?.message).toBe('boom');
     });
+
+    it('isolates prepare on a dedicated worker and distributes sessions across an execution worker pool', async () => {
+        const spawned: FakeWorker[] = [];
+        let terminated = 0;
+        const engine = new PineWorkerEngine({
+            poolSize: 2,
+            createWorker: () => {
+                const w = new FakeWorker();
+                w.terminate = () => {
+                    terminated += 1;
+                };
+                spawned.push(w);
+                return w;
+            },
+        });
+
+        // prepare() gets its own dedicated worker (spawned[0])
+        const p = engine.prepare('//src', 'ind-p');
+        expect(spawned).toHaveLength(1);
+        const prepW = spawned[0]!;
+        const prepMsg = prepW.last('prepare')!;
+        prepW.reply({ kind: 'prepared', reqId: prepMsg.reqId, prepared: PREPARED });
+        await expect(p).resolves.toMatchObject({ meta: { title: 'EMA' } });
+
+        // First two execute() calls spin up two distinct execution workers (never reusing prepW)
+        const s1 = engine.execute(makeReq({ fetchSeries: async () => [bar(99)] }), { onModel: () => {} });
+        const s2 = engine.execute(makeReq(), { onModel: () => {} });
+        expect(spawned).toHaveLength(3);
+        const execW1 = spawned[1]!;
+        const execW2 = spawned[2]!;
+        expect(execW1.last('execute')).toBeDefined();
+        expect(execW2.last('execute')).toBeDefined();
+        expect(prepW.last('execute')).toBeUndefined();
+
+        // fetchSeries reply routes back to the exact worker that asked (execW2)
+        execW2.reply({ kind: 'fetchSeries', reqId: 55, symbol: 'ES1!', timeframe: '5', range: { limit: 10 } });
+        await flush();
+        expect(execW2.last('fetchSeriesResult')).toMatchObject({ reqId: 55, bars: [bar(99)] });
+        expect(execW1.last('fetchSeriesResult')).toBeUndefined();
+
+        // Stopping s1 makes execW1 idle; a 3rd execute() reuses execW1 without exceeding poolSize=2
+        s1.stop();
+        const s3 = engine.execute(makeReq(), { onModel: () => {} });
+        expect(spawned).toHaveLength(3);
+        expect(execW1.posted.filter((m) => m.kind === 'execute')).toHaveLength(2);
+
+        s2.stop();
+        s3.stop();
+        engine.terminate();
+        expect(terminated).toBe(3);
+    });
+
+    it('skips redundant live stream restart on complete when older history was not prepended', () => {
+        const fake = new FakeWorker();
+        const engine = new PineWorkerEngine({ createWorker: () => fake });
+        const bars = [bar(10), bar(20), bar(30)];
+        const session = engine.execute(makeReq({ bars, getBars: () => bars, mode: 'live' }), { onModel: () => {} });
+
+        // No-op complete (prefix still starts at t=10, only forming bar updated): must NOT restart!
+        bars[2] = { ...bars[2]!, close: 99 };
+        session.notifyBars('complete');
+        const msg1 = fake.last('bars')!;
+        expect(msg1.restart).toBeUndefined();
+        expect(msg1.bars).toHaveLength(1);
+        expect(msg1.bars[0]!.close).toBe(99);
+
+        // Actual backfill prepend (older bar t=5 added): MUST restart over full depth!
+        bars.unshift(bar(5));
+        session.notifyBars('complete');
+        const msg2 = fake.last('bars')!;
+        expect(msg2.restart).toBe(true);
+        expect(msg2.bars).toHaveLength(4);
+    });
 });
