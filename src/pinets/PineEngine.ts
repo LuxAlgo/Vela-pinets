@@ -188,7 +188,7 @@ export class PineEngine implements ScriptingEngine {
             watch?.runStarted();
             try {
                 const outcome = await runPineStatic({
-                    ind: indicatorFor(token, token.source, inputs, props),
+                    ind: indicatorFor(token, token.source, inputs, props, req.prepared.inputs),
                     bars: getBars(),
                     market: req.market,
                     visibleRange,
