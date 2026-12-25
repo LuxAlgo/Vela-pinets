@@ -79,4 +79,12 @@ describe('chart addressing', () => {
         expect(isChartSeries('ACME', '240', NY)).toBe(false);
         expect(isChartSeries(undefined, undefined, NY)).toBe(true);
     });
+
+    it('distinguishes chart session when provided and keeps omitted session as wildcard', () => {
+        const ext: ExecutionMarket = { ...NY, session: 'extended' };
+        expect(isChartSeries('ACME', '60', ext)).toBe(true);
+        expect(isChartSeries('ACME', '60', ext, undefined)).toBe(true);
+        expect(isChartSeries('ACME', '60', ext, 'extended')).toBe(true);
+        expect(isChartSeries('ACME', '60', ext, 'regular')).toBe(false);
+    });
 });

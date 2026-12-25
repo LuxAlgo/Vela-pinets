@@ -19,6 +19,7 @@ import { ensurePineTablePatch } from './tablePatch';
 import { ensurePineMarkerPatch } from './markerPatch';
 import { chartTickerOf, isChartSeries, seriesEnd, syminfoForSymbol, toKlines, type PineKline } from './klines';
 import { footprintSurface, type FootprintSource, type FootprintSurface } from './footprints';
+import type { MarketTimeSource } from './marketTime';
 
 /**
  * The transport-agnostic PineTS runtime: parse a script, run it once over bars,
@@ -235,6 +236,32 @@ export function indicatorFor(cache: IndicatorCache, source: string, inputs: Reco
     return cache.lastInd;
 }
 
+interface SeriesRequestOptions {
+    session?: string;
+}
+
+interface PineTSOptions {
+    marketTime?: MarketTimeSource;
+    session?: string;
+    signal?: AbortSignal;
+}
+
+type PineTSConstructor = new (
+    source: unknown,
+    tickerId?: string,
+    timeframe?: string,
+    limit?: number,
+    sDate?: number,
+    eDate?: number,
+    options?: PineTSOptions,
+) => PineTS;
+
+/** Construct PineTS with optional 7th options argument while remaining compatible with 6-arg typings. */
+function createPineTS(source: unknown, tickerId: string, timeframe: string, limit: number, options?: PineTSOptions): PineTS {
+    const Ctor = PineTS as unknown as PineTSConstructor;
+    return options ? new Ctor(source, tickerId, timeframe, limit, undefined, undefined, options) : new Ctor(source, tickerId, timeframe, limit);
+}
+
 /** Run a prepared script once over `bars`, returning the neutral model + alerts/warnings. */
 export async function runPineStatic(opts: {
     ind: InstanceType<typeof Indicator>;
@@ -248,8 +275,10 @@ export async function runPineStatic(opts: {
     fetchSeries: FetchSeries | undefined;
     /** Host order-flow source behind `request.footprint()`; absent ≡ the call answers `na`. */
     footprints?: FootprintSource;
+    marketTime?: MarketTimeSource;
+    signal?: AbortSignal;
 }): Promise<PineRunResult> {
-    const { ind, bars, market, visibleRange, prepared, instanceId, inputs, props, fetchSeries, footprints } = opts;
+    const { ind, bars, market, visibleRange, prepared, instanceId, inputs, props, fetchSeries, footprints, marketTime, signal } = opts;
     ensurePineTablePatch();
     ensurePineMarkerPatch();
     const klines = toKlines(bars, market.timeframe, market.symbolInfo, Date.now());
@@ -260,12 +289,18 @@ export async function runPineStatic(opts: {
     // Footprints ride the same object as PineTS's optional `getFootprintData` surface,
     // present only when the host supplied a source.
     const source = {
-        getMarketData: (sym?: string, tf?: string, limit?: number, sDate?: number, eDate?: number) =>
-            isChartSeries(sym, tf, market) ? Promise.resolve(klines) : secondaryKlines(fetchSeries, sym, tf, limit, sDate, eDate, syminfoForSymbol(market, sym)),
+        getMarketData: (sym?: string, tf?: string, limit?: number, sDate?: number, eDate?: number, options?: SeriesRequestOptions) =>
+            isChartSeries(sym, tf, market, options?.session)
+                ? Promise.resolve(klines)
+                : secondaryKlines(fetchSeries, sym, tf, limit, sDate, eDate, syminfoForSymbol(market, sym), options?.session),
         getSymbolInfo: async (sym?: string) => syminfoForSymbol(market, sym),
         ...footprintSurface(footprints, () => market.symbol, () => market.timeframe, () => seriesEnd(klines, market.timeframe)),
     };
-    const pine = new PineTS(source as never, chartTickerOf(market), market.timeframe, klines.length);
+    const pine = createPineTS(source, chartTickerOf(market), market.timeframe, klines.length, {
+        marketTime,
+        session: market.session,
+        signal,
+    });
     const libraries = (prepared.token as PineToken).libraries;
     if (libraries) pine.setImportResolver(linkerFor(libraries));
     await pine.ready();
@@ -324,16 +359,17 @@ export async function secondaryKlines(
     sDate?: number,
     eDate?: number,
     syminfo?: Record<string, unknown>,
+    session?: string,
 ): Promise<PineKline[]> {
     if (!fetchSeries || !sym || !tf) return [];
-    const bars = await fetchSeries(sym, tf, { from: sDate, to: eDate, limit });
+    const bars = await fetchSeries(sym, tf, { from: sDate, to: eDate, limit, ...(session !== undefined ? { session } : {}) });
     return toKlines(bars, tf, syminfo, Date.now());
 }
 
 /** The streaming provider a live PineTS session polls (see {@link makeLiveProvider}). */
 export interface LiveProvider extends FootprintSurface {
     markDirty(): void;
-    getMarketData(ticker: string, tf: string, limit?: number, sDate?: number, eDate?: number): Promise<unknown[]>;
+    getMarketData(ticker: string, tf: string, limit?: number, sDate?: number, eDate?: number, options?: SeriesRequestOptions): Promise<unknown[]>;
     getSymbolInfo(ticker?: string): Promise<Record<string, unknown>>;
 }
 
@@ -360,11 +396,11 @@ export function makeLiveProvider(getBars: () => OHLCV[], getMarket: () => Execut
         markDirty: () => {
             dirty = true;
         },
-        getMarketData: async (ticker, tf, limit, sDate, eDate) => {
+        getMarketData: async (ticker, tf, limit, sDate, eDate, options) => {
             // Secondary series (request.security HTF/LTF/cross-symbol) → cache-backed gateway.
             const market = getMarket();
-            if (!isChartSeries(ticker, tf, market)) {
-                return secondaryKlines(fetchSeries, ticker, tf, limit, sDate, eDate, syminfoForSymbol(market, ticker));
+            if (!isChartSeries(ticker, tf, market, options?.session)) {
+                return secondaryKlines(fetchSeries, ticker, tf, limit, sDate, eDate, syminfoForSymbol(market, ticker), options?.session);
             }
             const klines = toKlines(getBars(), market.timeframe, market.symbolInfo, Date.now());
             // Initial load (no sDate): full history.
@@ -411,6 +447,7 @@ export function openLiveStream(opts: {
     fetchSeries?: FetchSeries;
     /** Host order-flow source behind `request.footprint()`; absent ≡ the call answers `na`. */
     footprints?: FootprintSource;
+    marketTime?: MarketTimeSource;
     visibleRange?: VisibleBarRange;
     onModel(model: IndicatorModel): void;
     onAlert?(alert: EngineAlert): void;
@@ -426,7 +463,13 @@ export function openLiveStream(opts: {
     // page would mount a partial one); ≥1 so an empty array can't zero the page size.
     const initialLen = Math.max(1, bars.length);
     const provider = makeLiveProvider(opts.bars, opts.market, opts.fetchSeries, opts.footprints);
-    const pine = new PineTS(provider as never, chartTickerOf(opts.market()), opts.market().timeframe, initialLen);
+    const market = opts.market();
+    const abort = new AbortController();
+    const pine = createPineTS(provider, chartTickerOf(market), market.timeframe, initialLen, {
+        marketTime: opts.marketTime,
+        session: market.session,
+        signal: abort.signal,
+    });
     if (opts.token.libraries) pine.setImportResolver(linkerFor(opts.token.libraries));
     if (opts.visibleRange) pine.setVisibleRange(opts.visibleRange.left, opts.visibleRange.right);
     const evt = pine.stream(ind, { live: true, interval: 1000, pageSize: initialLen }) as {
@@ -448,13 +491,20 @@ export function openLiveStream(opts: {
             opts.onError?.(err instanceof Error ? err : new Error(String(err)));
         }
     });
-    evt.on('alert', (a) => opts.onAlert?.(mapAlert(a as never)));
-    evt.on('warning', (w) => opts.onWarning?.(mapWarning(w as never)));
-    evt.on('error', (e) => opts.onError?.(e instanceof Error ? e : new Error(String(e))));
+    evt.on('alert', (a) => {
+        if (!stopped) opts.onAlert?.(mapAlert(a as never));
+    });
+    evt.on('warning', (w) => {
+        if (!stopped) opts.onWarning?.(mapWarning(w as never));
+    });
+    evt.on('error', (e) => {
+        if (!stopped) opts.onError?.(e instanceof Error ? e : new Error(String(e)));
+    });
     return {
         stop: () => {
             stopped = true;
             evt.stop();
+            abort.abort();
         },
         setVisibleRange: (left, right) => {
             pine.setVisibleRange(left, right);

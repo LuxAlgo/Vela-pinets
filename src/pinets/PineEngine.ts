@@ -9,6 +9,7 @@ import type {
 } from '@luxalgo/vela/plugin';
 import type { OHLCV } from '@luxalgo/vela/plugin';
 import type { InputValue } from '@luxalgo/vela/plugin';
+import type { MarketTimeSource } from './marketTime';
 import {
     preparePineWithLibraries,
     indicatorFor,
@@ -52,6 +53,8 @@ export interface PineEngineOptions {
      * surface. Absent ≡ `request.footprint()` answers `na` on every bar.
      */
     footprints?: FootprintSource;
+    /** Batched trading-day and period windows for Pine time built-ins. */
+    marketTime?: MarketTimeSource;
     /**
      * Where the libraries of `import <user>/<library>/<version>` statements come from.
      * Asked at prepare for each library a script imports (and theirs); a script importing
@@ -74,12 +77,14 @@ export class PineEngine implements ScriptingEngine {
     private readonly defaultProps: Record<string, InputValue> | undefined;
     private readonly propsVisibility: PropsFilter;
     private readonly footprints: FootprintSource | undefined;
+    private readonly marketTime: MarketTimeSource | undefined;
     private readonly importResolver: PineLibraryResolver | undefined;
 
     constructor(opts: PineEngineOptions = {}) {
         this.defaultProps = opts.defaultProps;
         this.propsVisibility = opts.props ?? 'all';
         this.footprints = opts.footprints;
+        this.marketTime = opts.marketTime;
         this.importResolver = opts.importResolver;
     }
 
@@ -108,6 +113,7 @@ export class PineEngine implements ScriptingEngine {
             let started = false;
 
             const start = (): void => {
+                if (stopped) return;
                 started = true;
                 stream?.stop();
                 watch?.runStarted(true);
@@ -121,6 +127,7 @@ export class PineEngine implements ScriptingEngine {
                     market: () => req.market,
                     fetchSeries,
                     footprints,
+                    marketTime: this.marketTime,
                     visibleRange,
                     onModel: (m) => {
                         if (!stopped) handlers.onModel(m);
@@ -181,65 +188,97 @@ export class PineEngine implements ScriptingEngine {
         // the first run over the full history. Backfill pokes are ignored outright.
         let deferred = req.historyState === 'backfill';
         let lastCtx: unknown = null;
-        let running = false;
-        const runOnce = async (): Promise<void> => {
-            if (stopped) return;
-            running = true;
+        let dirty = false;
+        let runSeq = 0;
+        let activeRun: { id: number; abort: AbortController; done: boolean } | null = null;
+
+        const launchRun = (): void => {
+            if (stopped || deferred || !dirty || activeRun !== null) return;
+            dirty = false;
+            const id = ++runSeq;
+            const run = { id, abort: new AbortController(), done: false };
+            activeRun = run;
             watch?.runStarted();
-            try {
-                const outcome = await runPineStatic({
-                    ind: indicatorFor(token, token.source, inputs, props),
-                    bars: getBars(),
-                    market: req.market,
-                    visibleRange,
-                    prepared: req.prepared,
-                    instanceId: token.instanceId,
-                    inputs,
-                    props,
-                    fetchSeries,
-                    footprints,
-                });
-                if (stopped) return;
-                lastCtx = outcome.ctx;
-                running = false;
-                req.prepared.reactsToViewport = outcome.reactsToViewport; // refine in place
-                for (const a of outcome.alerts) handlers.onAlert?.(a);
-                for (const w of outcome.warnings) handlers.onWarning?.(w);
-                // A null model = the run never executed (zero bars): emit nothing — the
-                // host keeps its prepared placeholder and pokes the session when bars land.
-                if (outcome.model) handlers.onModel(outcome.model);
-                handlers.onDone?.();
-            } catch (err) {
-                handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
-            } finally {
-                watch?.runEnded();
+            void (async (): Promise<void> => {
+                try {
+                    const outcome = await runPineStatic({
+                        ind: indicatorFor(token, token.source, inputs, props),
+                        bars: getBars(),
+                        market: req.market,
+                        visibleRange,
+                        prepared: req.prepared,
+                        instanceId: token.instanceId,
+                        inputs,
+                        props,
+                        fetchSeries,
+                        footprints,
+                        marketTime: this.marketTime,
+                        signal: run.abort.signal,
+                    });
+                    if (stopped || id !== runSeq) return;
+                    lastCtx = outcome.ctx;
+                    run.done = true;
+                    req.prepared.reactsToViewport = outcome.reactsToViewport; // refine in place
+                    for (const a of outcome.alerts) handlers.onAlert?.(a);
+                    for (const w of outcome.warnings) handlers.onWarning?.(w);
+                    // A null model = the run never executed (zero bars): emit nothing — the
+                    // host keeps its prepared placeholder and pokes the session when bars land.
+                    if (outcome.model) handlers.onModel(outcome.model);
+                    handlers.onDone?.();
+                } catch (err) {
+                    run.done = true;
+                    if (!stopped && id === runSeq) {
+                        handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
+                    }
+                } finally {
+                    if (activeRun === run) activeRun = null;
+                    watch?.runEnded();
+                    if (!stopped && !deferred && dirty && activeRun === null) launchRun();
+                }
+            })();
+        };
+
+        const scheduleRun = (supersede: boolean): void => {
+            if (stopped || deferred) return;
+            dirty = true;
+            if (supersede) {
+                runSeq += 1;
+                if (activeRun && !activeRun.done) activeRun.abort.abort();
             }
+            if (activeRun === null) launchRun();
         };
+
         rerun = (): void => {
-            if (!stopped && !deferred) void runOnce();
+            scheduleRun(false);
         };
-        if (!deferred) void runOnce();
+        scheduleRun(false);
 
         return {
             getContext: (select) =>
-                Promise.resolve(lastCtx === null ? null : snapshotFromCtx(lastCtx, running ? 'computing' : 'idle', select)),
+                Promise.resolve(
+                    lastCtx === null
+                        ? null
+                        : snapshotFromCtx(lastCtx, !stopped && activeRun !== null && !activeRun.done ? 'computing' : 'idle', select),
+                ),
             stop: () => {
                 stopped = true;
+                runSeq += 1;
+                if (activeRun && !activeRun.done) activeRun.abort.abort();
                 watch?.stop();
             },
             update: (next, nextProps) => {
                 inputs = { ...inputs, ...next };
                 if (nextProps) props = { ...props, ...nextProps };
-                if (!deferred) void runOnce();
+                scheduleRun(true);
             },
             setVisibleRange: (range) => {
                 visibleRange = range;
-                if (!deferred) void runOnce();
+                scheduleRun(true);
             },
             notifyBars: (reason) => {
                 if (reason === 'backfill') return;
                 if (reason === 'complete') deferred = false;
-                if (!deferred) void runOnce();
+                scheduleRun(false);
             },
         };
     }
