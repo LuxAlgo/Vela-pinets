@@ -77,7 +77,7 @@ function tfMinutesFor(tf: string | undefined): number | null {
  * open→close span keep the offset of the open (off by the jump on those bars, twice a
  * year).
  */
-function sessionCloser(bars: OHLCV[], tf: string | undefined, syminfo: unknown): ((openMs: number) => number | null) | null {
+function sessionCloser(bars: readonly OHLCV[], tf: string | undefined, syminfo: unknown): ((openMs: number) => number | null) | null {
     // `unknown` on purpose: callers hand over whatever symbol-info shape their feed
     // declares (the port type varies across host versions) — one narrowing here keeps
     // every call site assertion-free under either set of typings.
@@ -116,18 +116,26 @@ function isTickTimeframe(tf: string | undefined): boolean {
     return m[1] === '' || parseInt(m[1]!, 10) >= 1;
 }
 
+/** Valid explicit bar close: finite Unix ms strictly after the bar's open time. */
+function explicitCloseTime(bar: OHLCV & { closeTime?: number }): number | undefined {
+    const ct = bar.closeTime;
+    return typeof ct === 'number' && Number.isFinite(ct) && ct > bar.time ? ct : undefined;
+}
+
 /** OHLCV → PineTS kline shape (openTime-keyed). `bars` are oldest first; `tf` and `syminfo`
- *  are the series' own, and without them no bar gets a `closeTime`.
+ *  are the series' own, and without them no bar gets an inferred `closeTime`.
  *  - On a tick timeframe (`1T`, `10T`, …), every bar before the newest is already closed
  *    and closes at the next bar's open (capped at `now` when supplied so clock skew or a
  *    same-millisecond burst never misses `barstate.isconfirmed`). The newest bar emits no
- *    `closeTime` (it is still forming until another bar opens).
- *  - On a fixed timeframe with a session-market syminfo, each kline carries its session
- *    close as `closeTime`; continuous markets (and W/M) emit none and the
- *    engine's `open + tf` net applies. */
-export function toKlines(bars: OHLCV[], tf?: string, syminfo?: unknown, now?: number): PineKline[] {
+ *    `closeTime` (it is still forming until another bar opens). Any `closeTime` carried on
+ *    input bars is ignored on tick timeframes.
+ *  - On a time-based timeframe, a bar's valid explicit exclusive `closeTime` (finite and
+ *    strictly greater than `bar.time`) takes precedence. Otherwise, a session-market
+ *    syminfo provides the session close as `closeTime`; continuous markets (and W/M) emit
+ *    none and the engine's `open + tf` net applies. */
+export function toKlines(bars: readonly (OHLCV & { closeTime?: number })[], tf?: string, syminfo?: unknown, now?: number): PineKline[] {
     const tick = isTickTimeframe(tf);
-    const closer = tick ? null : sessionCloser(bars, tf, syminfo);
+    let closer: ((openMs: number) => number | null) | null | undefined;
     return bars.map((b, i) => {
         const k: PineKline = { openTime: b.time, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume ?? 0 };
         let ct: number | null | undefined;
@@ -135,7 +143,11 @@ export function toKlines(bars: OHLCV[], tf?: string, syminfo?: unknown, now?: nu
             const next = bars[i + 1];
             if (next) ct = now != null ? Math.min(next.time, now) : next.time;
         } else {
-            ct = closer?.(b.time);
+            ct = explicitCloseTime(b);
+            if (ct === undefined) {
+                if (closer === undefined) closer = sessionCloser(bars, tf, syminfo);
+                ct = closer?.(b.time);
+            }
         }
         if (ct != null) k.closeTime = ct;
         return k;

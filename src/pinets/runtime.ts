@@ -372,7 +372,7 @@ export function makeLiveProvider(getBars: () => OHLCV[], getMarket: () => Execut
             // Streaming update: only the forming candle + any newer bars.
             const tail = klines.filter((k) => k.openTime >= sDate);
             const last = tail[tail.length - 1];
-            const sig = last ? `${tail.length}|${last.openTime}|${last.close}|${last.high}|${last.low}|${last.volume}` : '';
+            const sig = last ? `${tail.length}|${last.openTime}|${last.close}|${last.high}|${last.low}|${last.volume}|${last.closeTime ?? ''}` : '';
             if (!dirty && sig === lastKey) return []; // unchanged → no re-execution
             dirty = false;
             lastKey = sig;

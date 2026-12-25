@@ -124,6 +124,17 @@ The package also ships self-contained browser builds for script-tag usage:
 engines to `window.VelaPinets`. Load Vela's `vela.global.js` first so
 `@luxalgo/vela` resolves to the page's `window.Vela`.
 
+## Bar close times
+
+Time-based bars can carry an optional `closeTime`, the exclusive bar-end timestamp in
+Unix milliseconds (not the last-trade time). Both engines and
+`@luxalgo/vela-pinets/klines` honor `closeTime` for Pine's `time_close` on chart bars
+and on secondary bars fetched by `request.security()`, supporting early closes and
+calendar periods (`1W`, `1M`). Values must be finite and strictly greater than `time`;
+invalid or absent values fall back to the session close when available, and otherwise
+to PineTS's timeframe calculation. On tick timeframes (`1T`, `10T`, …), `closeTime` is
+ignored and each closed bar ends when the next bar opens.
+
 ## Strategies
 
 A `strategy()` script runs through the same engine as an indicator. PineTS's
@@ -245,10 +256,12 @@ const klines = toKlines(bars, '60', symbolInfo); // bars: Vela's OHLCV[], oldest
 const context = await new PineTS(klines, 'AAPL', '60').run(source);
 ```
 
-Pass the timeframe and the symbol info: on a market with trading sessions they set each
+Pass the timeframe and the symbol info: a time bar carrying a valid exclusive `closeTime`
+(finite and `> time`) keeps it, and otherwise a market with trading sessions sets each
 bar's `closeTime`, so a 15:30 hourly bar closes at 16:00. Markets that trade around the
-clock, and weekly or monthly bars, get no `closeTime`, and PineTS applies the timeframe.
-Holidays and early closes are not accounted for.
+clock, and weekly or monthly bars without an explicit `closeTime`, get no `closeTime`,
+and PineTS applies the timeframe. Holidays and early closes are only reflected when bars
+provide their own `closeTime`.
 
 | Export | What it does |
 | --- | --- |
