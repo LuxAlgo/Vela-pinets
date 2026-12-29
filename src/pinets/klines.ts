@@ -175,15 +175,20 @@ export function isChartSeries(sym: string | undefined, tf: string | undefined, m
     return (sym == null || sym === chartTickerOf(market)) && (tf == null || tf === market.timeframe);
 }
 
+/** PineTS can ask for the chart ticker without its venue. A chart-type suffix changes
+ *  the bars to fetch, but the instrument keeps its trading session and symbol facts. */
+export function isChartSymbol(market: ExecutionMarket, sym: string): boolean {
+    const requested = sym.split(';')[0]!.toUpperCase();
+    const chart = market.symbol.toUpperCase();
+    return requested === chart || chart.endsWith(`:${requested}`) || requested === market.symbolInfo?.ticker?.toUpperCase();
+}
+
 /** Pine's `syminfo` for the market's own symbol (`sym` omitted) or another one: the feed's
  *  `symbolInfo` for the former, a neutral placeholder built from the ticker for the latter
  *  and for a market that has none. */
 export function syminfoForSymbol(market: ExecutionMarket, sym?: string): Record<string, unknown> {
-    // A secondary symbol may arrive as an extended ticker ("SYM;heikinashi"); synthesize
-    // the display fields from the PLAIN symbol (the modifier is a data-routing marker,
-    // not part of the instrument's identity).
-    const plain = sym ? sym.split(';')[0]! : sym;
-    return plain && plain !== market.symbol ? syminfoFor({ symbol: plain, timeframe: market.timeframe }) : syminfoFor(market);
+    if (!sym || isChartSymbol(market, sym)) return syminfoFor(market);
+    return syminfoFor({ symbol: sym.split(';')[0]!, timeframe: market.timeframe });
 }
 
 /** Symbol info for execution: prefer the feed's, else synthesize from the ticker. */

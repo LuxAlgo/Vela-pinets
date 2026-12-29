@@ -17,7 +17,7 @@ import { mapInputs } from './inputsMeta';
 import { mapProps, applyProps } from './propsMeta';
 import { ensurePineTablePatch } from './tablePatch';
 import { ensurePineMarkerPatch } from './markerPatch';
-import { chartTickerOf, isChartSeries, seriesEnd, syminfoForSymbol, toKlines, type PineKline } from './klines';
+import { chartTickerOf, isChartSeries, isChartSymbol, seriesEnd, syminfoForSymbol, toKlines, type PineKline } from './klines';
 import { footprintSurface, type FootprintSource, type FootprintSurface } from './footprints';
 
 /**
@@ -261,7 +261,7 @@ export async function runPineStatic(opts: {
     // present only when the host supplied a source.
     const source = {
         getMarketData: (sym?: string, tf?: string, limit?: number, sDate?: number, eDate?: number) =>
-            isChartSeries(sym, tf, market) ? Promise.resolve(klines) : secondaryKlines(fetchSeries, sym, tf, limit, sDate, eDate, syminfoForSymbol(market, sym)),
+            isChartSeries(sym, tf, market) ? Promise.resolve(klines) : secondaryKlines(fetchSeries, market, sym, tf, limit, sDate, eDate),
         getSymbolInfo: async (sym?: string) => syminfoForSymbol(market, sym),
         ...footprintSurface(footprints, () => market.symbol, () => market.timeframe, () => seriesEnd(klines, market.timeframe)),
     };
@@ -318,16 +318,18 @@ export function pineCtxToModel(ctx: unknown, instanceId: string, prepared: Prepa
 /** Klines for a secondary (non-chart) series via Vela's cache-backed gateway. */
 export async function secondaryKlines(
     fetchSeries: FetchSeries | undefined,
+    market: ExecutionMarket,
     sym: string | undefined,
     tf: string | undefined,
     limit?: number,
     sDate?: number,
     eDate?: number,
-    syminfo?: Record<string, unknown>,
 ): Promise<PineKline[]> {
     if (!fetchSeries || !sym || !tf) return [];
-    const bars = await fetchSeries(sym, tf, { from: sDate, to: eDate, limit });
-    return toKlines(bars, tf, syminfo, Date.now());
+    const sameSymbol = isChartSymbol(market, sym);
+    const session = sameSymbol ? market.session : undefined;
+    const bars = await fetchSeries(sym, tf, { from: sDate, to: eDate, limit, ...(session ? { session } : {}) });
+    return toKlines(bars, tf, sameSymbol ? market.symbolInfo : undefined, Date.now());
 }
 
 /** The streaming provider a live PineTS session polls (see {@link makeLiveProvider}). */
@@ -364,7 +366,7 @@ export function makeLiveProvider(getBars: () => OHLCV[], getMarket: () => Execut
             // Secondary series (request.security HTF/LTF/cross-symbol) → cache-backed gateway.
             const market = getMarket();
             if (!isChartSeries(ticker, tf, market)) {
-                return secondaryKlines(fetchSeries, ticker, tf, limit, sDate, eDate, syminfoForSymbol(market, ticker));
+                return secondaryKlines(fetchSeries, market, ticker, tf, limit, sDate, eDate);
             }
             const klines = toKlines(getBars(), market.timeframe, market.symbolInfo, Date.now());
             // Initial load (no sDate): full history.

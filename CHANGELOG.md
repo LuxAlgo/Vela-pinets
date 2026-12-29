@@ -2,6 +2,14 @@
 
 All notable changes to Vela-pinets, newest first.
 
+## [Unreleased]
+
+### Fixed
+
+- **Requests for the chart symbol follow its trading session.** On an extended-hours
+  chart, `request.security()` and `request.security_lower_tf()` now include overnight
+  bars when the feed provides them. This applies to both history and live updates.
+
 ## [v0.3.8]
 
 ### Added
