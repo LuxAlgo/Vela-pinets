@@ -116,6 +116,22 @@ including its **return value**, via `handle.context()` (read-only snapshots,
 worker-safe). See Vela's [scripting engines](https://docs.luxalgo.com/vela/user/scripting-engines)
 guide.
 
+### Requesting another timeframe
+
+Both engines use the chart's trading session for `request.security()` and
+`request.security_lower_tf()` on the chart symbol. For example, on a five-minute
+futures chart, select extended hours to include overnight minutes in this count.
+
+```pine
+//@version=6
+indicator("One-minute bars per chart bar")
+minutes = request.security_lower_tf(syminfo.tickerid, "1", close)
+plot(array.size(minutes), "Count")
+```
+
+The count can be less than five while a bar forms or when the feed has gaps.
+Requests for other symbols use the provider's default session.
+
 ### Browser bundle
 
 The package also ships self-contained browser builds for script-tag usage:
