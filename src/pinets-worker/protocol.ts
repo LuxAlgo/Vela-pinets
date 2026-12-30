@@ -49,6 +49,12 @@ export type MainToWorker =
           historyState?: 'backfill' | 'complete';
           /** The engine holds a footprint source — the worker exposes `getFootprintData` and round-trips it. */
           footprints?: true;
+          /**
+           * Optional two-stage progressive tail size: when `bars.length > progressiveTailBars * 2`,
+           * the worker renders a fast preview over the last `progressiveTailBars` bars first
+           * (anchored via `model.anchorTime`) and then computes full history in the background.
+           */
+          progressiveTailBars?: number;
       }
     | { kind: 'update'; sessionId: number; inputs: Record<string, InputValue>; props?: Record<string, InputValue> }
     | { kind: 'setVisibleRange'; sessionId: number; range: VisibleBarRange }
