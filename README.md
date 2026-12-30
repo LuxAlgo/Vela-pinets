@@ -45,9 +45,8 @@ executes is.
 
 - **`PineEngine`**: the in-process engine. The simplest setup — transpile and execute
   on the chart's thread.
-- **`PineWorkerEngine`**: the same Pine semantics in a Web Worker. The worker source
-  is inlined at build time and spawned from a Blob URL, so heavy scripts never block
-  the chart.
+- **`PineWorkerEngine`** runs Pine in a Web Worker. Use the embedded Blob worker
+  or [host the worker yourself](#hosting-the-worker).
 - **Declaration props**: both engines publish the mutable `indicator()` /
   `strategy()` arguments (`initial_capital`, `precision`, …) as a props schema. Vela
   shows them on the settings dialog's **Properties** tab; hosts override them via
@@ -115,6 +114,40 @@ Host tooling can execute-and-inject safely with `chart.runIndicator(source)`
 including its **return value**, via `handle.context()` (read-only snapshots,
 worker-safe). See Vela's [scripting engines](https://docs.luxalgo.com/vela/user/scripting-engines)
 guide.
+
+### Hosting the worker
+
+Copy `node_modules/@luxalgo/vela-pinets/dist/vela.pinets-worker.global.js` to your
+application's static assets. Serve it as JavaScript from the same origin as the
+page. Use the file from the same package version as the engine and update both
+together. Building from source with `npm run build` produces the same file in `dist/`.
+
+```ts
+import { PineWorkerEngine } from '@luxalgo/vela-pinets';
+
+const engine = new PineWorkerEngine({
+    workerUrl: '/workers/vela.pinets-worker.global.js',
+    startupTimeoutMs: 10_000,
+});
+chart.registerEngine('pine', engine);
+```
+
+In a workspace, create one engine per chart in the `engines.pine` factory.
+The page's `worker-src` must allow the URL. A Blob worker inherits the page's
+Content Security Policy. A separately served worker uses the policy on its own
+HTTP response. PineTS compiles scripts dynamically, so that worker still needs
+`'unsafe-eval'` in its `script-src`. The page can keep its existing script policy.
+
+If the worker fails to load or start, `prepare()` rejects and the chart's
+`runScript()` and `runIndicator()` resolve with `ok: false` and an error. Check
+the browser's Network panel for the HTTP status. The engine never falls back
+to a Blob or the main thread. The next run starts a new worker at the same URL.
+
+The startup timer defaults to 10 seconds and stops when the worker is ready.
+It places no limit on script execution. Set `startupTimeoutMs: 0` to disable
+the timer. To cancel startup, call `engine.terminate()`. This stops **all**
+scripts on that engine, rejects pending preparations and resolves outstanding
+context reads with `null`. Run the scripts again to restart them.
 
 ### Requesting another timeframe
 

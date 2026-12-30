@@ -1,18 +1,10 @@
 import { defineConfig } from 'tsup';
-import * as esbuild from 'esbuild';
+import type { Plugin } from 'esbuild';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { bundleWorker, workerFilename } from './worker-bundle';
 
-/**
- * Inlines a worker entry as a string — the same mechanism as Vela's own build.
- * `import code from 'inline-worker:./worker.ts'` bundles that entry into a
- * self-contained IIFE at build time and yields its source as a default-exported
- * string; `PineWorkerEngine` spawns it from a Blob URL at runtime — no separate
- * file, no URL to configure. The nested build sets no `external`, so the worker
- * carries its own pinets AND the few `@luxalgo/vela/plugin` values it uses
- * (series identity, palette): a worker is a separate execution context with no
- * module graph to share.
- */
-const inlineWorker = (): esbuild.Plugin => ({
+const inlineWorker = (): Plugin => ({
     name: 'inline-worker',
     setup(build) {
         const PREFIX = 'inline-worker:';
@@ -21,17 +13,14 @@ const inlineWorker = (): esbuild.Plugin => ({
             namespace: 'inline-worker',
         }));
         build.onLoad({ filter: /.*/, namespace: 'inline-worker' }, async (args) => {
-            const out = await esbuild.build({
-                entryPoints: [args.path],
-                bundle: true,
-                write: false,
-                format: 'iife',
-                platform: 'browser',
-                minify: true,
-                sourcemap: false,
-                target: 'es2020',
-            });
-            return { contents: `export default ${JSON.stringify(out.outputFiles?.[0]?.text ?? '')};`, loader: 'js', watchFiles: [args.path] };
+            const code = await bundleWorker(args.path, true);
+            // Only the library build cleans dist. Its ESM pass owns the one hosted copy.
+            const { format, outdir } = build.initialOptions;
+            if (format === 'esm' && outdir) {
+                await mkdir(outdir, { recursive: true });
+                await writeFile(resolve(outdir, workerFilename), code);
+            }
+            return { contents: `export default ${JSON.stringify(code)};`, loader: 'js', watchFiles: [args.path] };
         });
     },
 });
@@ -41,7 +30,7 @@ const inlineWorker = (): esbuild.Plugin => ({
  * script loads NEXT TO `vela.global.js` and shares its one Vela instance — bundling a
  * second Vela would duplicate the SDK registries, not just the bytes.
  */
-const velaAsGlobal = (): esbuild.Plugin => ({
+const velaAsGlobal = (): Plugin => ({
     name: 'vela-as-global',
     setup(build) {
         build.onResolve({ filter: /^@luxalgo\/vela(\/|$)/ }, (args) => ({ path: args.path, namespace: 'vela-as-global' }));

@@ -2,6 +2,21 @@
 
 All notable changes to Vela-pinets, newest first.
 
+## [v0.3.10]
+
+### Added
+
+- **Host the Pine worker on your own server.** The package now ships
+  `dist/vela.pinets-worker.global.js`, the same worker the engine embeds by default.
+  Serve the file from your application's origin and pass its URL as `workerUrl`.
+
+### Fixed
+
+- **A worker that fails to load no longer leaves Run pending.** A missing worker file,
+  a browser error or a startup timeout fails the waiting scripts. The next run tries
+  the configured worker again. Set `startupTimeoutMs` to change the 10-second limit
+  or use `0` to disable the timer. Calling `terminate()` also settles pending requests.
+
 ## [v0.3.9]
 
 ### Fixed

@@ -326,3 +326,6 @@ ctx.addEventListener('message', (event) => {
         }
     }
 });
+
+// Host imports and script preparation can take arbitrarily long after startup.
+post({ kind: 'ready' });

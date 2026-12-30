@@ -69,6 +69,7 @@ export type MainToWorker =
     | { kind: 'resolveImportResult'; reqId: number; source?: string | null; error?: string };
 
 export type WorkerToMain =
+    | { kind: 'ready' }
     | { kind: 'prepared'; reqId: number; prepared?: PreparedScript; error?: string }
     | { kind: 'model'; sessionId: number; model: IndicatorModel }
     | { kind: 'alert'; sessionId: number; alert: EngineAlert }
