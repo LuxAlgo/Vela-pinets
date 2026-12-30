@@ -340,4 +340,35 @@ describe('PineWorkerEngine (proxy)', () => {
         fake.reply({ kind: 'error', sessionId: sid, message: 'boom' });
         expect(errs[0]?.message).toBe('boom');
     });
+
+    it('throttles intra-bar live notifyBars bursts with liveBarThrottleMs while flushing new bars immediately', async () => {
+        const fake = new FakeWorker();
+        const engine = new PineWorkerEngine({ createWorker: () => fake, liveBarThrottleMs: 40 });
+        const bars = [bar(1000), bar(2000)];
+        const session = engine.execute(makeReq({ bars, getBars: () => bars, mode: 'live' }), { onModel: () => {} });
+
+        // First intra-bar tick fires immediately (leading edge).
+        bars[1] = { ...bars[1]!, close: 101 };
+        session.notifyBars();
+        // Rapid burst within throttle window coalesces to one trailing flush.
+        bars[1] = { ...bars[1], close: 102 };
+        session.notifyBars();
+        bars[1] = { ...bars[1], close: 103 };
+        session.notifyBars();
+        expect(fake.posted.filter((m) => m.kind === 'bars')).toHaveLength(1);
+
+        await new Promise((r) => setTimeout(r, 70));
+        const afterTrailing = fake.posted.filter((m) => m.kind === 'bars');
+        expect(afterTrailing).toHaveLength(2);
+        expect(afterTrailing[1]!.bars[afterTrailing[1]!.bars.length - 1]!.close).toBe(103);
+
+        // New bar (bar close / next bucket) flushes immediately at 0ms even inside the throttle window.
+        bars.push({ ...bar(3000), close: 110 });
+        session.notifyBars();
+        const afterNewBar = fake.posted.filter((m) => m.kind === 'bars');
+        expect(afterNewBar).toHaveLength(3);
+        expect(afterNewBar[2]!.bars[afterNewBar[2]!.bars.length - 1]!.time).toBe(3000);
+        expect(afterNewBar[2]!.bars[afterNewBar[2]!.bars.length - 1]!.close).toBe(110);
+        engine.terminate();
+    });
 });
