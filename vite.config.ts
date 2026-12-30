@@ -1,6 +1,6 @@
 import { defineConfig } from 'vite';
-import * as esbuild from 'esbuild';
 import { dirname, resolve } from 'node:path';
+import { bundleWorker, workerFilename } from './worker-bundle';
 
 /**
  * Playground server: `npm run playground` serves playground/ with the ENGINE imported
@@ -19,6 +19,14 @@ export default defineConfig({
     plugins: [
         {
             name: 'inline-worker',
+            configureServer(server) {
+                server.middlewares.use(`/${workerFilename}`, (_req, res, next) => {
+                    bundleWorker(resolve('src/pinets-worker/worker.ts'), false).then((code) => {
+                        res.setHeader('Content-Type', 'text/javascript');
+                        res.end(code);
+                    }, next);
+                });
+            },
             resolveId(id: string, importer?: string) {
                 if (!id.startsWith('inline-worker:')) return undefined;
                 const entry = resolve(dirname(importer ?? ''), id.slice('inline-worker:'.length));
@@ -27,18 +35,8 @@ export default defineConfig({
             async load(id: string) {
                 if (!id.startsWith('\0inline-worker\0')) return undefined;
                 const entry = id.slice('\0inline-worker\0'.length);
-                const out = await esbuild.build({
-                    entryPoints: [entry],
-                    bundle: true,
-                    write: false,
-                    format: 'iife',
-                    platform: 'browser',
-                    minify: false, // dev: fast + debuggable; the production build minifies
-                    sourcemap: false,
-                    target: 'es2020',
-                });
                 this.addWatchFile(entry);
-                return `export default ${JSON.stringify(out.outputFiles?.[0]?.text ?? '')};`;
+                return `export default ${JSON.stringify(await bundleWorker(entry, false))};`;
             },
         },
     ],

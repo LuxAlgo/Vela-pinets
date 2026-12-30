@@ -23,6 +23,8 @@ export interface PineWorkerOptions {
      * to load a hosted worker file instead — e.g. under a CSP that blocks `blob:`.
      */
     workerUrl?: string;
+    /** Maximum time for the worker to start, in milliseconds (default 10,000). Zero disables the timer. */
+    startupTimeoutMs?: number;
     /** Worker factory — tests inject a fake; defaults to the inlined Blob worker. */
     createWorker?: () => WorkerLike;
     /**
@@ -64,11 +66,25 @@ export interface PineWorkerOptions {
  * Pass `workerUrl` to load a hosted file instead.
  */
 function spawnWorker(workerUrl?: string): WorkerLike {
-    if (workerUrl) return new Worker(workerUrl);
+    if (workerUrl !== undefined) {
+        if (!workerUrl.trim()) throw new Error('Pine worker URL is empty.');
+        return new Worker(workerUrl);
+    }
     const url = URL.createObjectURL(new Blob([workerCode], { type: 'application/javascript' }));
-    const worker = new Worker(url) as unknown as WorkerLike;
-    URL.revokeObjectURL(url); // the Worker keeps the blob alive after construction
-    return worker;
+    try {
+        return new Worker(url);
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+// Cleanup is shared across scripts. A failing host callback must not strand the others.
+function duringShutdown(callback: () => void): void {
+    try {
+        callback();
+    } catch (error) {
+        console.error('[vela-pinets] Worker cleanup failed', error);
+    }
 }
 
 interface SessionEntry {
@@ -105,6 +121,9 @@ export class PineWorkerEngine implements ScriptingEngine {
     readonly capabilities: EngineCapabilities = { streaming: true, visibleRange: true, inputs: true, props: true };
 
     private worker: WorkerLike | null = null;
+    private readonly startupTimeoutMs: number;
+    private startupTimer?: ReturnType<typeof setTimeout>;
+    private listeners?: AbortController;
     private readonly spawn: () => WorkerLike;
     private readonly defaultProps: Record<string, InputValue> | undefined;
     private readonly propsVisibility: PropsFilter | undefined;
@@ -117,7 +136,12 @@ export class PineWorkerEngine implements ScriptingEngine {
     private sessionId = 0;
 
     constructor(opts: PineWorkerOptions = {}) {
-        this.spawn = opts.createWorker ?? ((): WorkerLike => spawnWorker(opts.workerUrl));
+        const { workerUrl, startupTimeoutMs = 10_000 } = opts;
+        if (!Number.isInteger(startupTimeoutMs) || startupTimeoutMs < 0 || startupTimeoutMs > 2_147_483_647) {
+            throw new RangeError('startupTimeoutMs must be an integer between 0 and 2147483647.');
+        }
+        this.startupTimeoutMs = startupTimeoutMs;
+        this.spawn = opts.createWorker ?? ((): WorkerLike => spawnWorker(workerUrl));
         this.defaultProps = opts.defaultProps;
         this.propsVisibility = opts.props;
         this.footprints = opts.footprints;
@@ -127,8 +151,9 @@ export class PineWorkerEngine implements ScriptingEngine {
     prepare(source: string, instanceId: string): Promise<PreparedScript> {
         const reqId = ++this.reqId;
         return new Promise<PreparedScript>((resolve, reject) => {
+            const worker = this.workerInstance();
             this.prepares.set(reqId, { resolve, reject });
-            this.post({
+            const msg: MainToWorker = {
                 kind: 'prepare',
                 reqId,
                 source,
@@ -136,7 +161,13 @@ export class PineWorkerEngine implements ScriptingEngine {
                 ...(this.defaultProps ? { defaultProps: this.defaultProps } : {}),
                 ...(this.propsVisibility ? { propsVisibility: this.propsVisibility } : {}),
                 ...(this.importResolver ? { importResolver: true as const } : {}),
-            });
+            };
+            try {
+                worker.postMessage(msg);
+            } catch (error) {
+                this.prepares.delete(reqId);
+                reject(error instanceof Error ? error : new Error(String(error)));
+            }
         });
     }
 
@@ -144,6 +175,7 @@ export class PineWorkerEngine implements ScriptingEngine {
         const sessionId = ++this.sessionId;
         const mode: 'static' | 'live' = req.mode === 'live' ? 'live' : 'static';
         const bars = this.barsOf(req);
+        this.workerInstance();
         const entry: SessionEntry = { handlers, req, mode, pendingRuns: 0, dirtyBars: false, lastSentTime: bars[bars.length - 1]?.time ?? 0 };
         // More footprint history re-runs the session the way a completed backfill does: a
         // fresh full snapshot, coalesced behind a static run in flight, a restarted stream.
@@ -164,21 +196,29 @@ export class PineWorkerEngine implements ScriptingEngine {
             ...(this.footprints ? { footprints: true as const } : {}),
         };
         // Live messages never enter the pending-run bookkeeping — the stream acks nothing.
-        if (mode === 'live') this.post(msg);
-        else this.postRun(entry, msg);
+        try {
+            if (mode === 'live') this.post(msg);
+            else this.postRun(entry, msg);
+        } catch (error) {
+            this.sessions.delete(sessionId);
+            entry.footprints?.stop();
+            throw error;
+        }
         return {
             getContext: (select) =>
                 new Promise<EngineContextSnapshot | null>((resolve) => {
+                    if (!this.sessions.has(sessionId)) return resolve(null);
                     const reqId = ++this.reqId;
                     this.contextWaits.set(reqId, resolve);
                     this.post({ kind: 'getContext', sessionId, reqId, select });
                 }),
             stop: () => {
+                if (!this.sessions.delete(sessionId)) return;
                 this.post({ kind: 'stop', sessionId });
                 entry.footprints?.stop();
-                this.sessions.delete(sessionId);
             },
             update: (inputs, props) => {
+                if (!this.sessions.has(sessionId)) return;
                 const msg: MainToWorker = { kind: 'update', sessionId, inputs, ...(props ? { props } : {}) };
                 if (mode === 'live') {
                     this.post(msg);
@@ -186,6 +226,7 @@ export class PineWorkerEngine implements ScriptingEngine {
                 } else this.postRun(entry, msg);
             },
             setVisibleRange: (range) => {
+                if (!this.sessions.has(sessionId)) return;
                 if (mode === 'live') this.post({ kind: 'setVisibleRange', sessionId, range });
                 else this.postRun(entry, { kind: 'setVisibleRange', sessionId, range });
             },
@@ -249,10 +290,31 @@ export class PineWorkerEngine implements ScriptingEngine {
         }
     }
 
-    /** Terminate the worker (no port hook calls this yet; exposed for host cleanup). */
+    /** Cancel all work on this engine. A later request starts a fresh worker. */
     terminate(): void {
-        this.worker?.terminate();
+        this.shutdown(new Error('Pine worker terminated.'));
+    }
+
+    private shutdown(error: Error): void {
+        const worker = this.worker;
+        if (!worker) return;
         this.worker = null;
+        clearTimeout(this.startupTimer);
+        this.listeners?.abort();
+        duringShutdown(() => worker.terminate());
+
+        for (const pending of this.prepares.values()) pending.reject(error);
+        this.prepares.clear();
+        for (const resolve of this.contextWaits.values()) resolve(null);
+        this.contextWaits.clear();
+
+        // An error handler can stop its session or start a new script synchronously.
+        const sessions = [...this.sessions.values()];
+        this.sessions.clear();
+        for (const session of sessions) {
+            duringShutdown(() => session.footprints?.stop());
+            duringShutdown(() => session.handlers.onError?.(error));
+        }
     }
 
     private barsOf(req: ExecutionRequest): OHLCV[] {
@@ -260,15 +322,60 @@ export class PineWorkerEngine implements ScriptingEngine {
     }
 
     private workerInstance(): WorkerLike {
-        if (!this.worker) {
-            this.worker = this.spawn();
-            this.worker.addEventListener('message', (e) => this.onMessage(e.data as WorkerToMain));
+        if (this.worker) return this.worker;
+        const worker = this.spawn();
+        this.worker = worker;
+        let starting = true;
+        const fail = (message: string): void => {
+            if (worker === this.worker) this.shutdown(new Error(message));
+        };
+        const receive = (event: { data: unknown }): void => {
+            if (worker !== this.worker) return;
+            const msg = event.data as WorkerToMain | null;
+            if (!msg || typeof msg !== 'object') return;
+            // Older hosted workers acknowledge startup with their first reply.
+            if (starting && (msg.kind === 'ready' || this.isReply(msg))) {
+                starting = false;
+                clearTimeout(this.startupTimer);
+            }
+            this.onMessage(msg);
+        };
+        if (this.startupTimeoutMs > 0) {
+            this.startupTimer = setTimeout(() => fail(`Pine worker startup timed out after ${this.startupTimeoutMs} ms.`), this.startupTimeoutMs);
         }
-        return this.worker;
+        // Minimal custom workers implement only the message listener.
+        if (worker instanceof EventTarget) {
+            this.listeners = new AbortController();
+            const { signal } = this.listeners;
+            worker.addEventListener('error', () => fail(starting
+                ? 'Pine worker failed to start. Check the worker URL, response headers and Content Security Policy.'
+                : 'Pine worker stopped unexpectedly.'), { signal });
+            worker.addEventListener('messageerror', () => fail('Could not read a message from the Pine worker.'), { signal });
+            worker.addEventListener('message', (event) => receive(event as MessageEvent), { signal });
+        } else {
+            worker.addEventListener('message', receive);
+        }
+        return worker;
+    }
+
+    private isReply(msg: WorkerToMain): boolean {
+        if (msg.kind === 'prepared') return this.prepares.has(msg.reqId);
+        if (msg.kind === 'resolveImport') return this.prepares.size > 0;
+        if (msg.kind === 'contextResult') return this.contextWaits.has(msg.reqId);
+        if (msg.kind === 'fetchSeries') return this.sessions.size > 0;
+        return 'sessionId' in msg && this.sessions.has(msg.sessionId);
     }
 
     private post(msg: MainToWorker): void {
-        this.workerInstance().postMessage(msg);
+        this.worker?.postMessage(msg);
+    }
+
+    // Request IDs restart in each worker. A slow host response must never reach its successor.
+    private replyToWorker(): (msg: MainToWorker) => void {
+        const worker = this.worker;
+        return (msg) => {
+            if (worker === this.worker) this.post(msg);
+        };
     }
 
     private onMessage(msg: WorkerToMain): void {
@@ -277,8 +384,8 @@ export class PineWorkerEngine implements ScriptingEngine {
                 const p = this.prepares.get(msg.reqId);
                 if (!p) return;
                 this.prepares.delete(msg.reqId);
-                if (msg.error) p.reject(new Error(msg.error));
-                else if (msg.prepared) p.resolve(msg.prepared);
+                if (msg.prepared && !msg.error) p.resolve(msg.prepared);
+                else p.reject(new Error(msg.error || 'Invalid response from the Pine worker.'));
                 return;
             }
             case 'model':
@@ -329,15 +436,16 @@ export class PineWorkerEngine implements ScriptingEngine {
      * cache-backed gateway (same provider, neutral by (symbol, timeframe)).
      */
     private async serveFetch(reqId: number, symbol: string, timeframe: string, range: BarRange): Promise<void> {
+        const reply = this.replyToWorker();
         const fetchSeries = [...this.sessions.values()].find((s) => s.req.fetchSeries)?.req.fetchSeries;
         if (!fetchSeries) {
-            this.post({ kind: 'fetchSeriesResult', reqId, bars: [] });
+            reply({ kind: 'fetchSeriesResult', reqId, bars: [] });
             return;
         }
         try {
-            this.post({ kind: 'fetchSeriesResult', reqId, bars: await fetchSeries(symbol, timeframe, range) });
+            reply({ kind: 'fetchSeriesResult', reqId, bars: await fetchSeries(symbol, timeframe, range) });
         } catch (err) {
-            this.post({ kind: 'fetchSeriesResult', reqId, error: err instanceof Error ? err.message : String(err), ...(isSeriesRefusal(err) ? { refusal: refusalFields(err) } : {}) });
+            reply({ kind: 'fetchSeriesResult', reqId, error: err instanceof Error ? err.message : String(err), ...(isSeriesRefusal(err) ? { refusal: refusalFields(err) } : {}) });
         }
     }
 
@@ -348,26 +456,28 @@ export class PineWorkerEngine implements ScriptingEngine {
      * session stopped meanwhile, whose run posts nothing.
      */
     private async serveFootprints(reqId: number, sessionId: number, symbol: string, timeframe: string, range: FootprintRange): Promise<void> {
+        const reply = this.replyToWorker();
         const watch = this.sessions.get(sessionId)?.footprints;
         if (!watch) {
-            this.post({ kind: 'fetchFootprintsResult', reqId, bars: [] });
+            reply({ kind: 'fetchFootprintsResult', reqId, bars: [] });
             return;
         }
         try {
-            this.post({ kind: 'fetchFootprintsResult', reqId, bars: await watch.ask(symbol, timeframe, range) });
+            reply({ kind: 'fetchFootprintsResult', reqId, bars: await watch.ask(symbol, timeframe, range) });
         } catch (err) {
-            this.post({ kind: 'fetchFootprintsResult', reqId, error: err instanceof Error ? err.message : String(err) });
+            reply({ kind: 'fetchFootprintsResult', reqId, error: err instanceof Error ? err.message : String(err) });
         }
     }
 
     /** Answer a worker's library request from the engine's `importResolver` (null: unknown library). */
     private async serveImport(reqId: number, path: string, info: PineLibraryImport): Promise<void> {
+        const reply = this.replyToWorker();
         const resolver = this.importResolver;
         try {
             const source = !resolver ? null : typeof resolver === 'function' ? await resolver(path, info) : await resolver.resolve(path, info);
-            this.post({ kind: 'resolveImportResult', reqId, source: source ?? null });
+            reply({ kind: 'resolveImportResult', reqId, source: source ?? null });
         } catch (err) {
-            this.post({ kind: 'resolveImportResult', reqId, error: err instanceof Error ? err.message : String(err) });
+            reply({ kind: 'resolveImportResult', reqId, error: err instanceof Error ? err.message : String(err) });
         }
     }
 }
