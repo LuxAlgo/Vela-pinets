@@ -174,7 +174,7 @@ async function runSession(s: Session): Promise<void> {
     try {
         const token = s.prepared.token as PineToken;
         const outcome = await runPineStatic({
-            ind: indicatorFor(s.cache, token.source, s.inputs, s.props),
+            ind: indicatorFor(s.cache, token.source, s.inputs, s.props, s.prepared.inputs),
             bars: s.bars,
             market: s.market,
             visibleRange: s.visibleRange,
