@@ -21,7 +21,7 @@ import type {
 } from '@luxalgo/vela/plugin';
 import type { PinePlot } from './PineRun';
 import { asString } from './PineRun';
-import { normColor } from './colors';
+import { normColor, normTextColor } from './colors';
 import type { IdentityMap } from './identityMap';
 
 /**
@@ -200,7 +200,7 @@ export function toBoxes(plot: PinePlot, instanceId: string, ids: IdentityMap): D
             borderWidth: Math.max(0, coerceNum(o.border_width) ?? 1),
             borderStyle: lineStyleOf(o.border_style),
             text: textStr && textStr.length > 0 ? textStr : undefined,
-            textColor: normColor(o.text_color),
+            textColor: normTextColor(o.text_color),
             textSize: normTextSize(o.text_size),
             hAlign: normHAlign(o.text_halign),
             vAlign: normVAlign(o.text_valign),
@@ -263,7 +263,7 @@ export function toLabels(plot: PinePlot, instanceId: string, ids: IdentityMap): 
             style: normLabelStyle(o.style),
             color,
             noFill: invisible,
-            textColor: normColor(o.textcolor),
+            textColor: normTextColor(o.textcolor),
             size: normLabelSize(o.size),
             textAlign: normHAlign(o.textalign),
             tooltip: tip && tip.length > 0 ? tip : undefined,
@@ -354,7 +354,7 @@ function parseCell(raw: unknown): TableCell | null {
     const fmt = (asString(c.text_formatting) ?? '').toLowerCase();
     return {
         text: text && text.length > 0 ? text : undefined,
-        textColor: normColor(c.text_color),
+        textColor: normTextColor(c.text_color),
         bgColor: normColor(c.bgcolor),
         hAlign: normHAlign(c.text_halign),
         vAlign: normVAlign(c.text_valign),

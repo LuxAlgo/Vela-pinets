@@ -7,7 +7,7 @@ import type { TradeExecution } from '@luxalgo/vela/plugin';
 import type { PineRun, PinePlot, PineTrade } from './PineRun';
 import { asString, asNumber } from './PineRun';
 import { classifyStyle } from './styleMap';
-import { normColor, isVisibleColor, INVISIBLE_COLOR } from './colors';
+import { normColor, normTextColor, isVisibleColor, INVISIBLE_COLOR } from './colors';
 import { IdentityMap } from './identityMap';
 import { toLines, toBoxes, toLabels, toPolylines, toLinefills, toTables } from './drawings';
 import { ACCENT, BULLISH, BEARISH } from '@luxalgo/vela/plugin';
@@ -559,7 +559,7 @@ function markersToLabels(plot: PinePlot, instanceId: string, ids: IdentityMap): 
             text: char !== undefined ? (trimmed !== undefined ? `${char}\n${trimmed}` : char) : trimmed,
             style: char !== undefined ? 'none' : markerShape(asString(opts.shape) ?? asString(plot.options.shape)),
             color,
-            textColor: normColor(opts.textcolor) ?? normColor(plot.options.textcolor) ?? (char !== undefined ? color : undefined),
+            textColor: normTextColor(opts.textcolor) ?? normTextColor(plot.options.textcolor) ?? (char !== undefined ? color : undefined),
             size: arrowScale !== null && isNum ? arrowSize(Math.abs(v), arrowScale) : markerSize(asString(opts.size) ?? asString(plot.options.size)),
             textAlign: 'center',
             fontFamily: 'default',
